@@ -449,7 +449,7 @@ pub fn stream_simple_google_vertex(
 
 /// The thinking arm `stream_simple_google_vertex` picks for a model +
 /// reasoning level: disabled, level-based, or budget-based. Level-based covers
-/// Gemini 3 Pro/Flash and Gemma 4 (TS #2946: the Gemini API rejects
+/// Gemini 3 Pro/Flash, Gemini 4 and Gemma 4 (TS #2946: the Gemini API rejects
 /// `thinkingBudget` with a 400 for Gemma 4, so it must ride `thinkingLevel`
 /// like the Generative AI provider has since ee2483cd3).
 fn resolve_simple_thinking(
@@ -470,6 +470,7 @@ fn resolve_simple_thinking(
 
     if crate::providers::google_shared::is_gemini3_pro_model(&model.id)
         || crate::providers::google_shared::is_gemini3_flash_model(&model.id)
+        || crate::providers::google_shared::is_gemini4_model(&model.id)
         || crate::providers::google_shared::is_gemma4_model(&model.id)
     {
         return crate::providers::google::GoogleThinking {

@@ -18,7 +18,9 @@ use crate::oauth::{
     antigravity_user_agent, parse_google_antigravity_api_key, DAILY_ENDPOINT, PROD_ENDPOINT,
 };
 use crate::providers::google::{build_params, simple_google_options, GoogleOptions};
-use crate::providers::google_shared::{is_gemini3_flash_model, is_gemini3_pro_model};
+use crate::providers::google_shared::{
+    is_gemini3_flash_model, is_gemini3_pro_model, is_gemini4_model,
+};
 use crate::providers::google_stream::GoogleStreamState;
 use crate::registry::Provider;
 use crate::types::{
@@ -40,8 +42,8 @@ pub const API_GOOGLE_ANTIGRAVITY: &str = "google-antigravity";
 /// Antigravity's system preamble, which the backend expects first.
 const ANTIGRAVITY_SYSTEM_INSTRUCTION: &str = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.**Absolute paths only****Proactiveness**";
 /// The signature Google documents for a function call that has none
-/// (one made by another model earlier in the session): Gemini 3 refuses
-/// an unsigned call.
+/// (one made by another model earlier in the session): Gemini 3 and 4
+/// refuse an unsigned call.
 const UNSIGNED_CALL_SIGNATURE: &str = "skip_thought_signature_validator";
 
 pub fn stream_google_antigravity(
@@ -155,7 +157,10 @@ fn build_request(
         body.insert("sessionId".into(), json!(session_id));
     }
 
-    if is_gemini3_pro_model(&model.id) || is_gemini3_flash_model(&model.id) {
+    if is_gemini3_pro_model(&model.id)
+        || is_gemini3_flash_model(&model.id)
+        || is_gemini4_model(&model.id)
+    {
         let parts = body
             .get_mut("contents")
             .and_then(Value::as_array_mut)
@@ -172,13 +177,26 @@ fn build_request(
     }
 
     json!({
-        "model": model.id,
+        "model": backend_model_id(model, &request),
         "project": project_id,
         "request": request,
         "requestType": "agent",
         "userAgent": "antigravity",
         "requestId": format!("agent-{}-{:x}", now_ms(), rand::random::<u64>()),
     })
+}
+
+/// The backend's name for the model. A Gemini 4 model is served under one
+/// name per thinking level (`gemini-4-hydrogen-high`) and unknown without
+/// it; a request that sets no level goes to `high`, Gemini 4's default.
+fn backend_model_id(model: &Model, request: &Value) -> String {
+    if !is_gemini4_model(&model.id) {
+        return model.id.clone();
+    }
+    let level = request["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+        .as_str()
+        .unwrap_or("HIGH");
+    format!("{}-{}", model.id, level.to_ascii_lowercase())
 }
 
 /// A tool's JSON Schema as the backend's `parameters` schema: upper-case

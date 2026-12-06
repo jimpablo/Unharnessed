@@ -16,7 +16,7 @@ pub use crate::providers::google_stream::GoogleStreamState;
 pub const API_GOOGLE_GENERATIVE_AI: &str = "google-generative-ai";
 pub const API_GOOGLE_VERTEX: &str = "google-vertex";
 
-/// Thinking level values accepted by Gemini 3 models (`GoogleThinkingLevel`).
+/// Thinking level values accepted by Gemini 3 and 4 models (`GoogleThinkingLevel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // full TS option surface; the UNSPECIFIED variant is accepted wire input
 pub enum GoogleThinkingLevel {
@@ -25,6 +25,7 @@ pub enum GoogleThinkingLevel {
     Low,
     Medium,
     High,
+    Xhigh,
 }
 
 impl GoogleThinkingLevel {
@@ -35,6 +36,7 @@ impl GoogleThinkingLevel {
             GoogleThinkingLevel::Low => "LOW",
             GoogleThinkingLevel::Medium => "MEDIUM",
             GoogleThinkingLevel::High => "HIGH",
+            GoogleThinkingLevel::Xhigh => "XHIGH",
         }
     }
 }
@@ -512,6 +514,12 @@ pub fn is_gemini3_flash_model(model_id: &str) -> bool {
     regex_is_match(model_id, r"gemini-3(?:\.\d+)?-flash")
 }
 
+/// Gemini 4 takes thinking levels from `LOW` up: the API refuses
+/// `thinkingBudget` and `MINIMAL` for it.
+pub fn is_gemini4_model(model_id: &str) -> bool {
+    regex_is_match(model_id, r"gemini-4(?:\.\d+)?-")
+}
+
 fn regex_is_match(model_id: &str, pattern: &str) -> bool {
     let regex = regex::Regex::new(pattern).expect("static regex");
     regex.is_match(&model_id.to_lowercase())
@@ -519,10 +527,10 @@ fn regex_is_match(model_id: &str, pattern: &str) -> bool {
 
 /// Thinking config for disabled reasoning, per model family.
 pub fn get_disabled_thinking_config(model_id: &str) -> Value {
-    // Gemini 3.1 Pro cannot disable thinking, and Gemini 3 Flash / Flash-Lite
+    // Gemini 3.1 Pro and Gemini 4 cannot disable thinking, and Gemini 3 Flash / Flash-Lite
     // do not support full thinking-off: use the lowest supported level without
     // includeThoughts so hidden thinking remains invisible.
-    if is_gemini3_pro_model(model_id) {
+    if is_gemini3_pro_model(model_id) || is_gemini4_model(model_id) {
         return json!({ "thinkingLevel": "LOW" });
     }
     if is_gemini3_flash_model(model_id) {
@@ -535,7 +543,7 @@ pub fn get_disabled_thinking_config(model_id: &str) -> Value {
     json!({ "thinkingBudget": 0 })
 }
 
-/// Map an Unharnessed thinking level to a Gemini 3 thinking level.
+/// Map an Unharnessed thinking level to a Gemini 3 or 4 thinking level.
 pub fn get_thinking_level(
     effort: crate::types::ModelThinkingLevel,
     model_id: &str,
@@ -545,6 +553,16 @@ pub fn get_thinking_level(
         return match effort {
             ModelThinkingLevel::Minimal | ModelThinkingLevel::Low => GoogleThinkingLevel::Low,
             _ => GoogleThinkingLevel::High,
+        };
+    }
+    if is_gemini4_model(model_id) {
+        return match effort {
+            ModelThinkingLevel::Off | ModelThinkingLevel::Minimal | ModelThinkingLevel::Low => {
+                GoogleThinkingLevel::Low
+            }
+            ModelThinkingLevel::Medium => GoogleThinkingLevel::Medium,
+            ModelThinkingLevel::High => GoogleThinkingLevel::High,
+            ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max => GoogleThinkingLevel::Xhigh,
         };
     }
     if is_gemma4_model(model_id) {

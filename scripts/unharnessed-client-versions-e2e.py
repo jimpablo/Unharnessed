@@ -46,7 +46,7 @@ ENV.update(UNHARNESSED_KERNEL_VENV=str(OUT / "kernel-venv"), DO_NOT_TRACK="1",
 CATALOG = json.loads((ROOT / "crates/uh-models/tests/fixtures/catalog.v1.json").read_text())
 CATALOG_URL = "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/models/catalog.v1.json"
 CLAUDE = "anthropic/" + next(m["id"] for m in CATALOG["models"] if m["provider"] == "anthropic")
-GEMINI = "google-antigravity/gemini-3.8-flash-low"
+GEMINI = "google-antigravity/gemini-4-hydrogen"
 CLAUDE_CACHE, GEMINI_CACHE = "claude-code-version.json", "antigravity-version.json"
 ANSWER = "Hi."
 FAILED = []

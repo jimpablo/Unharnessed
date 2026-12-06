@@ -1,6 +1,6 @@
 //! Google Generative AI (Gemini API) streaming provider.
 //! Port of `packages/ai/src/providers/google.ts` (the `@google/genai` SDK): REST
-//! `streamGenerateContent` SSE streaming, thinking config (levels for Gemini 3,
+//! `streamGenerateContent` SSE streaming, thinking config (levels for Gemini 3 and 4,
 //! budgets for Gemini 2.5), tool config, and usage accounting.
 
 use serde_json::{json, Map, Value};
@@ -413,6 +413,7 @@ pub(crate) fn simple_google_options(
 
     if crate::providers::google_shared::is_gemini3_pro_model(&model.id)
         || crate::providers::google_shared::is_gemini3_flash_model(&model.id)
+        || crate::providers::google_shared::is_gemini4_model(&model.id)
         || crate::providers::google_shared::is_gemma4_model(&model.id)
     {
         return GoogleOptions {

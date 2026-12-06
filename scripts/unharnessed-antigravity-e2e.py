@@ -2,8 +2,9 @@
 """End-to-end checks of the Google Antigravity subscription over ACP on the
 real binary: its provider row, the browser login up to its first network
 call (the sign-in URL, the callback server, a redirect and a paste from
-another login, a cancel), and a turn with a stored login: the model in the
-picker, the request the backend receives, a tool call and its result.
+another login, a cancel), and a turn with a stored login: the models in the
+picker, the request the backend receives, a tool call and its result, then
+the name and level each model is asked under at each of its thinking levels.
 
 usage: scripts/unharnessed-antigravity-e2e.py <out-dir>
 
@@ -51,7 +52,14 @@ CATALOG_URL = "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-c
 FAILED = []
 
 PROVIDER = "google-antigravity"
-MODEL = "gemini-3.8-flash-low"
+MODEL = "gemini-4-hydrogen"
+# Each model's thinking levels, in the picker's order.
+MODELS = {
+    "gemini-3.5-flash-lite": ["minimal", "low", "medium", "high"],
+    "gemini-4-carbon": ["low", "medium", "high"],
+    "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+    "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+}
 PORT = 51121
 LIST = "_unharnessed/providers/list"
 LOGIN = "_unharnessed/providers/login"
@@ -199,6 +207,10 @@ class Agent:
     def request(self, method, params, timeout=30):
         return self.wait(self.send(method, params), timeout)
 
+    def set_option(self, config_id, value):
+        return self.request("session/set_config_option",
+                            {"sessionId": self.session_id, "configId": config_id, "value": value})
+
     def login_update(self, kind, timeout=30):
         """The next login update of `kind` (earlier ones of other kinds are skipped)."""
         deadline = time.time() + timeout
@@ -314,14 +326,15 @@ def scenario_turn():
     answer = agent.request("session/new", {"cwd": str(agent.work), "mcpServers": []}, timeout=120)
     agent.session_id = answer["result"]["sessionId"]
     picker = next(o for o in answer["result"]["configOptions"] if o["id"] == "model")
-    value = json.dumps([PROVIDER, MODEL], separators=(",", ":"))
+    values = {model: json.dumps([PROVIDER, model], separators=(",", ":")) for model in MODELS}
+    value = values[MODEL]
     choice = next((c for c in picker["options"] if c["value"] == value), None)
-    check("picker: the subscription's model is the one available, though the catalog does not list it",
-          [c["value"] for c in picker["options"]] == [value] and picker["currentValue"] == value,
+    check("picker: the subscription's models are the ones available, though the catalog does not list them",
+          [c["value"] for c in picker["options"]] == list(values.values()) and picker["currentValue"] == value,
           ([c["value"] for c in picker["options"]], picker["currentValue"]))
     details = (choice or {}).get("_meta", {}).get("unharnessed", {}).get("model")
     check("picker: its details: name, context, image input, no cost",
-          details is not None and details["name"] == "Gemini 3.8 Flash" and details["contextWindow"] == 1_048_576
+          details is not None and details["name"] == "Gemini 4 Hydrogen" and details["contextWindow"] == 1_048_576
           and details["input"] == ["text", "image"] and details["cost"]["input"] == 0, details)
 
     prompt = [{"type": "text", "text": "What is six times seven? Compute it."}]
@@ -340,8 +353,9 @@ def scenario_turn():
           and first.get("authorization") == "Bearer e2e-access"
           and re.fullmatch(r"antigravity/\d+(\.\d+)+ darwin/arm64", first.get("userAgent") or ""),
           {key: first.get(key) for key in ("path", "authorization", "userAgent")})
-    check("request: the envelope names the model and the stored project",
-          body.get("model") == MODEL and body.get("project") == "e2e-project"
+    level = request.get("generationConfig", {}).get("thinkingConfig", {}).get("thinkingLevel", "")
+    check("request: the envelope names the model at its thinking level and the stored project",
+          body.get("model") == f"{MODEL}-{level.lower()}" and body.get("project") == "e2e-project"
           and body.get("requestType") == "agent" and body.get("userAgent") == "antigravity"
           and body.get("requestId", "").startswith("agent-"), {key: body.get(key) for key in body if key != "request"})
     instruction = request.get("systemInstruction") or {}
@@ -379,6 +393,28 @@ def scenario_turn():
     check("result: the cell ran, and its output is the function response",
           len(results) == 1 and results[0].get("name") == "ipython"
           and "42" in results[0].get("response", {}).get("output", ""), results)
+
+    # The session's call was signed by Hydrogen: another model gets it with
+    # Google's placeholder signature.
+    for model, levels in MODELS.items():
+        options = agent.set_option("model", values[model])["result"]["configOptions"]
+        offered = [c["value"] for c in next(o for o in options if o["id"] == "thought_level")["options"]]
+        check(f"levels: {model} offers {', '.join(levels)}", offered == levels, offered)
+        for level in levels:
+            agent.set_option("thought_level", level)
+            backend.requests.clear()
+            answer = agent.request("session/prompt", {"sessionId": agent.session_id, "prompt": prompt}, timeout=60)
+            body = (backend.requests or [{}])[0].get("body") or {}
+            request = body.get("request") or {}
+            name = f"{model}-{level}" if model.startswith("gemini-4-") else model
+            config = request.get("generationConfig", {}).get("thinkingConfig")
+            signatures = [part.get("thoughtSignature") for c in request.get("contents", []) for part in c["parts"]
+                          if "functionCall" in part]
+            check(f"levels: {model} at {level} is asked as {name}",
+                  answer.get("result", {}).get("stopReason") == "end_turn" and body.get("model") == name
+                  and config == {"includeThoughts": True, "thinkingLevel": level.upper()}
+                  and signatures == [SIGNATURE if model == MODEL else "skip_thought_signature_validator"],
+                  (answer, body.get("model"), config, signatures))
 
     result = agent.request(LOGOUT, {"providerId": PROVIDER})["result"]
     check("logout: done, the row disconnected, auth.json without it",
