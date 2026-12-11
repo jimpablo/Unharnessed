@@ -6,8 +6,8 @@
 //! it over a command channel and receive events over a fresh channel per
 //! request. The handshake sends the same beta header the codex-rs client
 //! sends (`OpenAI-Beta: responses_websockets=2026-02-06`) plus custom
-//! headers via an explicit `http::Request` (plain `connect_async` accepts
-//! `http::Request`, which carries headers).
+//! headers via an explicit `http::Request`. The TCP connection is opened with
+//! Happy Eyeballs (`connect_tcp`) before the TLS and WebSocket handshakes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -227,7 +227,10 @@ async fn spawn_connection_worker(
         return Err(CodexStreamError::Aborted);
     }
 
-    let connect = tokio_tungstenite::connect_async(request);
+    let connect = async {
+        let tcp = connect_tcp(request.uri()).await.map_err(WsError::Io)?;
+        tokio_tungstenite::client_async_tls(request, tcp).await
+    };
     let (stream, _response) = match signal.as_ref() {
         Some(signal) => {
             tokio::select! {
@@ -243,6 +246,101 @@ async fn spawn_connection_worker(
     let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>(4);
     tokio::spawn(connection_worker(stream, command_rx));
     Ok((command_tx, connection_id))
+}
+
+/// How long one connection attempt runs alone before the next address is
+/// tried alongside it (RFC 8305's "Connection Attempt Delay").
+const CONNECTION_ATTEMPT_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Open the TCP connection for a WebSocket URL the way browsers, curl and
+/// the HTTP client of the SSE path do (Happy Eyeballs, RFC 8305): the
+/// resolved addresses alternate between IPv6 and IPv4, and each attempt
+/// that has not connected after [`CONNECTION_ATTEMPT_DELAY`] is joined by
+/// the next one; the first connection wins. Trying the addresses one after
+/// the other, as `connect_async` does, stalls a whole request on a network
+/// that hands out IPv6 addresses but drops IPv6 traffic: each dead address
+/// waits for the system's connect timeout (75 s on macOS) before IPv4 is
+/// tried.
+async fn connect_tcp(uri: &http::Uri) -> std::io::Result<TcpStream> {
+    let host = uri
+        .host()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "URL has no host"))?;
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
+    let resolved: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((host, port)).await?.collect();
+    if resolved.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{host} resolved to no address"),
+        ));
+    }
+    connect_first(interleave_address_families(resolved)).await
+}
+
+/// Race connections to `addresses` (in order, at least one), each one
+/// starting [`CONNECTION_ATTEMPT_DELAY`] after the previous or as soon as it
+/// fails; the first to connect wins and the others are dropped. When all
+/// fail, the last failure is returned.
+async fn connect_first(addresses: Vec<std::net::SocketAddr>) -> std::io::Result<TcpStream> {
+    let mut addresses = addresses.into_iter();
+    let mut attempts = tokio::task::JoinSet::new();
+    let Some(first) = addresses.next() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no address to connect to",
+        ));
+    };
+    attempts.spawn(TcpStream::connect(first));
+    loop {
+        let more = !addresses.as_slice().is_empty();
+        tokio::select! {
+            Some(joined) = attempts.join_next() => {
+                let error = match joined {
+                    // Dropping `attempts` aborts the attempts still running.
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(error)) => error,
+                    Err(join_error) => std::io::Error::other(join_error),
+                };
+                // A failed attempt starts the next one at once; the last
+                // one to fail gives its error.
+                if let Some(next) = addresses.next() {
+                    attempts.spawn(TcpStream::connect(next));
+                } else if attempts.is_empty() {
+                    return Err(error);
+                }
+            }
+            () = tokio::time::sleep(CONNECTION_ATTEMPT_DELAY), if more => {
+                if let Some(next) = addresses.next() {
+                    attempts.spawn(TcpStream::connect(next));
+                }
+            }
+        }
+    }
+}
+
+/// Order resolved addresses for [`connect_tcp`]: the family of the first
+/// address first, then alternating with the other family (RFC 8305 §4).
+fn interleave_address_families(addresses: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    let first_is_v6 = addresses.first().is_some_and(std::net::SocketAddr::is_ipv6);
+    let (preferred, other): (Vec<_>, Vec<_>) = addresses
+        .into_iter()
+        .partition(|address| address.is_ipv6() == first_is_v6);
+    let mut preferred = preferred.into_iter();
+    let mut other = other.into_iter();
+    let mut ordered = Vec::with_capacity(preferred.len() + other.len());
+    loop {
+        match (preferred.next(), other.next()) {
+            (None, None) => return ordered,
+            (first, second) => ordered.extend(first.into_iter().chain(second)),
+        }
+    }
 }
 
 /// Port of `parseWebSocket`: per-request event forwarding with completion
@@ -642,6 +740,98 @@ pub fn build_cached_websocket_request_body(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // How connecting to a host with several addresses can go wrong:
+    // - an address that silently drops the connection (an IPv6 that the
+    //   network hands out but does not carry) holds the request for the
+    //   system's connect timeout before a working address is tried;
+    // - an address that refuses the connection delays the next one;
+    // - when every address fails, the connection hangs or panics instead of
+    //   returning an error;
+    // - the address order keeps a whole family (all IPv6) ahead of the
+    //   other, so the fallback only comes after every address of the first.
+
+    /// TEST-NET-1 (RFC 5737): never routed, so connecting to it either
+    /// hangs (dropped) or fails at once, depending on the network.
+    const DROPPED: &str = "192.0.2.1:443";
+
+    async fn listener() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    /// A loopback port nothing listens on: connecting to it is refused.
+    async fn refused() -> std::net::SocketAddr {
+        let (listener, address) = listener().await;
+        drop(listener);
+        address
+    }
+
+    #[tokio::test]
+    async fn a_dropped_first_address_falls_back_after_the_attempt_delay() {
+        let (_listener, working) = listener().await;
+        let started = std::time::Instant::now();
+        let stream = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connect_first(vec![DROPPED.parse().unwrap(), working]),
+        )
+        .await
+        .expect("the working address connects without waiting for the dropped one")
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), working);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_refused_first_address_falls_back_at_once() {
+        let (_listener, working) = listener().await;
+        let started = std::time::Instant::now();
+        let stream = connect_first(vec![refused().await, working]).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), working);
+        assert!(started.elapsed() < CONNECTION_ATTEMPT_DELAY);
+    }
+
+    #[tokio::test]
+    async fn every_address_refused_is_an_error() {
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connect_first(vec![refused().await, refused().await]),
+        )
+        .await
+        .expect("no hang")
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(connect_first(Vec::new()).await.is_err());
+    }
+
+    #[test]
+    fn address_families_alternate_from_the_first_one() {
+        let parse = |list: &[&str]| -> Vec<std::net::SocketAddr> {
+            list.iter()
+                .map(|address| address.parse().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            interleave_address_families(parse(&[
+                "[::1]:1",
+                "[::2]:1",
+                "[::3]:1",
+                "1.0.0.1:1",
+                "1.0.0.2:1"
+            ])),
+            parse(&["[::1]:1", "1.0.0.1:1", "[::2]:1", "1.0.0.2:1", "[::3]:1"])
+        );
+        assert_eq!(
+            interleave_address_families(parse(&["1.0.0.1:1", "[::1]:1", "1.0.0.2:1"])),
+            parse(&["1.0.0.1:1", "[::1]:1", "1.0.0.2:1"])
+        );
+        assert_eq!(
+            interleave_address_families(parse(&["[::1]:1", "[::2]:1"])),
+            parse(&["[::1]:1", "[::2]:1"])
+        );
+        assert!(interleave_address_families(Vec::new()).is_empty());
+    }
 
     fn continuation(last_body: Value, items: Vec<Value>) -> ContinuationState {
         ContinuationState {
