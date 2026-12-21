@@ -99,7 +99,7 @@ jobs:
       - name: Bootstrap the kernel venv (ready before the kernel e2e tests)
         run: ./target/debug/unharnessed --unharnessed-bootstrap
       - name: Test (workspace)
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   # The dependency audit: the same advisories + licenses check as
   # `make deny` (deny.toml). Advisories that are triaged-unmaintained carry

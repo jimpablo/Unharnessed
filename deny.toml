@@ -17,10 +17,12 @@ ignore = [
   # timing oracle exists. Reviewed 2026-09-17; drop rsa (uh-ai lane) or
   # re-triage when rsa publishes a fix.
   { id = "RUSTSEC-2023-0071", reason = "unpatched upstream; rsa is an unused uh-ai dep, no signing path executes it (reviewed 2026-09-17)" },
-  # `paste` proc-macro is unmaintained; pulled by ratatui (build-time only,
-  # no vulnerable code path). Reviewed 2026-09-17; revisit when ratatui
-  # drops the dep.
-  { id = "RUSTSEC-2024-0436", reason = "unmaintained proc-macro via ratatui, build-time only (reviewed 2026-09-17)" },
+  # `unsafe-libyaml` is unmaintained (repository archived); no vulnerability
+  # is reported and no safe upgrade exists. Pulled by serde_yaml, which only
+  # parses the frontmatter of skill files (uh-core skills/frontmatter.rs).
+  # Reviewed 2026-12-21; drop the entry when serde_yaml is replaced by a
+  # maintained parser.
+  { id = "RUSTSEC-2024-0449", reason = "unmaintained, no vulnerability reported; serde_yaml only parses skill frontmatter (reviewed 2026-12-21)" },
 ]
 
 [licenses]
