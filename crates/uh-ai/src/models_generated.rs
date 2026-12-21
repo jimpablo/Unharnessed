@@ -399,30 +399,6 @@ compat: Some(RawCompat {
     // subscription's models are the ones listed here.
     RawModel {
         provider: "google-antigravity",
-        id: "gemini-3.5-flash-lite",
-        name: "Gemini 3.5 Flash-Lite",
-        api: "google-antigravity",
-        base_url: "https://daily-cloudcode-pa.googleapis.com",
-        reasoning: true,
-        thinking_levels: &[
-                (crate::types::ModelThinkingLevel::Off, None),
-                (crate::types::ModelThinkingLevel::Minimal, Some("minimal")),
-                (crate::types::ModelThinkingLevel::Low, Some("low")),
-                (crate::types::ModelThinkingLevel::Medium, Some("medium")),
-                (crate::types::ModelThinkingLevel::High, Some("high")),
-                (crate::types::ModelThinkingLevel::Xhigh, None),
-                (crate::types::ModelThinkingLevel::Max, None),
-        ],
-        input: &[crate::types::ModelInput::Text, crate::types::ModelInput::Image],
-        cost: (0.0, 0.0, 0.0, 0.0),
-        context_window: 1_048_576,
-        max_tokens: 65_535,
-        featured: None,
-        headers: &[],
-        compat: None,
-    },
-    RawModel {
-        provider: "google-antigravity",
         id: "gemini-4-carbon",
         name: "Gemini 4 Carbon",
         api: "google-antigravity",
@@ -4600,7 +4576,7 @@ mod tests {
             .map(|provider| get_models(provider).len())
             .sum();
         assert_eq!(
-            total, 156,
+            total, 155,
             "the TS fallback model list + Google Antigravity's"
         );
         assert_eq!(

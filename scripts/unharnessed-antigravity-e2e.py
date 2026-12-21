@@ -55,7 +55,6 @@ PROVIDER = "google-antigravity"
 MODEL = "gemini-4-hydrogen"
 # Each model's thinking levels, in the picker's order.
 MODELS = {
-    "gemini-3.5-flash-lite": ["minimal", "low", "medium", "high"],
     "gemini-4-carbon": ["low", "medium", "high"],
     "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
     "gemini-4-neon": ["low", "medium", "high", "xhigh"],
@@ -406,7 +405,7 @@ def scenario_turn():
             answer = agent.request("session/prompt", {"sessionId": agent.session_id, "prompt": prompt}, timeout=60)
             body = (backend.requests or [{}])[0].get("body") or {}
             request = body.get("request") or {}
-            name = f"{model}-{level}" if model.startswith("gemini-4-") else model
+            name = f"{model}-{level}"
             config = request.get("generationConfig", {}).get("thinkingConfig")
             signatures = [part.get("thoughtSignature") for c in request.get("contents", []) for part in c["parts"]
                           if "functionCall" in part]
