@@ -24,7 +24,7 @@ use crate::kernel::bootstrap::{
 };
 use crate::kernel::cancellation::AbortSignal;
 use crate::kernel::manager::{KernelStartOptions, ReplKernelManager};
-use crate::kernel::shared::ExecuteStatus;
+use crate::kernel::shared::{BackgroundCellOutcome, ExecuteStatus, PendingCompletions};
 use crate::kernel::shared::{
     ExecuteOptions, HostRequestHandlers, KernelManagerOptions, KernelShutdownOptions,
     KernelSnapshotConfig,
@@ -116,6 +116,11 @@ pub struct IpythonKernelProvisionerOptions {
     /// session can tell the model before it wastes turns calling them
     /// (TS `IpythonToolOptions.onUnavailableSkills`).
     pub on_unavailable_skills: Option<UnavailableSkillsCallback>,
+    /// How long a call waits for its cell by default before the cell
+    /// continues in the background, in milliseconds (the `pythonCellTimeoutMs`
+    /// setting; `Some(0)`: never in the background; `None`: the tool's
+    /// default).
+    pub cell_wait_ms: Option<u64>,
 }
 
 /// Why and how long the last startup failed, kept so `ensure()` callers see
@@ -164,6 +169,13 @@ pub struct IpythonKernelProvisioner {
     inner: Arc<ProvisionerInner>,
 }
 
+#[derive(Default)]
+struct CellCompletions {
+    /// A new counter on cancellation doubles as a generation token.
+    pending: Arc<PendingCompletions>,
+    ended: Vec<(BackgroundCellOutcome, bool)>,
+}
+
 struct ProvisionerInner {
     cwd: PathBuf,
     options: IpythonKernelProvisionerOptions,
@@ -173,10 +185,75 @@ struct ProvisionerInner {
     /// it, so a listener set while a kernel is still starting (a prewarm)
     /// hears that kernel too.
     change_listener: Arc<Mutex<Option<crate::kernel::shared::KernelChangeListener>>>,
+    background_cells: Mutex<CellCompletions>,
+    /// Hears each cell that ends in the background (the session's wakes).
+    background_cell_listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The highest cell number this session's kernels showed: a kernel
+    /// started later numbers its cells after it, so a number the
+    /// conversation names (`_out[N]`, `stop_cell`) never means another cell.
+    /// Kept beside the snapshot (`kernel-cells.json`), so a kernel started
+    /// by a later process numbers after it too, whatever snapshot it revives.
+    cell_base: std::sync::atomic::AtomicU64,
+    /// Serializes the writes of `cell_base` to its file.
+    cell_base_file: Mutex<()>,
+    /// Ends a call's wait on its cell early (a message for the running turn).
+    cell_wake: Mutex<Option<crate::kernel::cell_wake::CellWake>>,
+    /// The run's streak of cells that only poll work in the background.
+    polling: Mutex<crate::tools::busy_wait::BusyWaitSpinDetector>,
+}
+
+/// The file beside the snapshot that keeps the highest cell number the
+/// session showed.
+fn last_cell_number_path(dir: &Path) -> PathBuf {
+    dir.join("kernel-cells.json")
+}
+
+/// The highest cell number a session showed, as its earlier processes kept
+/// it; 0 when none did (or the file is unreadable).
+fn read_last_cell_number(dir: &Path) -> u64 {
+    std::fs::read(last_cell_number_path(dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get("lastCell").and_then(serde_json::Value::as_u64))
+        .unwrap_or(0)
+}
+
+impl ProvisionerInner {
+    fn note_cell(&self, cell: u64) {
+        let previous = self
+            .cell_base
+            .fetch_max(cell, std::sync::atomic::Ordering::SeqCst);
+        if cell <= previous {
+            return;
+        }
+        let Some(dir) = self.options.snapshot_dir.as_deref() else {
+            return;
+        };
+        // Under the lock, the latest maximum: a slower write never puts back
+        // a smaller one.
+        let _file = self
+            .cell_base_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last = self.cell_base.load(std::sync::atomic::Ordering::SeqCst);
+        let written = std::fs::create_dir_all(dir).and_then(|()| {
+            std::fs::write(
+                last_cell_number_path(dir),
+                serde_json::json!({ "lastCell": last }).to_string(),
+            )
+        });
+        if let Err(error) = written {
+            tracing::debug!("cell numbers not kept beside the snapshot: {error}");
+        }
+    }
 }
 
 impl IpythonKernelProvisioner {
     pub fn new(cwd: impl Into<PathBuf>, options: IpythonKernelProvisionerOptions) -> Self {
+        let last_cell = options
+            .snapshot_dir
+            .as_deref()
+            .map_or(0, read_last_cell_number);
         Self {
             inner: Arc::new(ProvisionerInner {
                 cwd: cwd.into(),
@@ -195,7 +272,222 @@ impl IpythonKernelProvisioner {
                 }),
                 dispose_signal: AbortSignal::new(),
                 change_listener: Arc::new(Mutex::new(None)),
+                background_cells: Mutex::default(),
+                background_cell_listener: Mutex::new(None),
+                cell_base: std::sync::atomic::AtomicU64::new(last_cell),
+                cell_base_file: Mutex::new(()),
+                cell_wake: Mutex::new(None),
+                polling: Mutex::new(crate::tools::busy_wait::BusyWaitSpinDetector::new()),
             }),
+        }
+    }
+
+    /// The conversation showed cell `cell` (a result, a report, or an
+    /// earlier process's results on resume): no kernel of this session
+    /// numbers a cell `cell` or below again.
+    pub fn note_cell(&self, cell: u64) {
+        self.inner.note_cell(cell);
+    }
+
+    fn completions(&self) -> std::sync::MutexGuard<'_, CellCompletions> {
+        self.inner
+            .background_cells
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A completion still owed or queued to wake the session.
+    #[must_use]
+    pub fn has_owed_background_cells(&self) -> bool {
+        let queue = self.completions();
+        queue.pending.count() > 0 || queue.ended.iter().any(|(_, quiet)| !quiet)
+    }
+
+    /// End a call's wait on its cell early with `wake` (`None` stops).
+    pub fn set_cell_wake(&self, wake: Option<crate::kernel::cell_wake::CellWake>) {
+        *self
+            .inner
+            .cell_wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = wake;
+    }
+
+    /// The wake a call's wait on its cell listens to.
+    #[must_use]
+    pub fn cell_wake(&self) -> Option<crate::kernel::cell_wake::CellWake> {
+        self.inner
+            .cell_wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Hear each cell that ends in the background (`None` stops).
+    pub fn set_background_cell_listener(&self, listener: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .inner
+            .background_cell_listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = listener;
+    }
+
+    /// Capture the current admission generation *before* starting the call.
+    /// Cancellation swaps it even when a detached result is between the
+    /// manager's active list and the session queue.
+    pub(crate) fn background_cell_sink(
+        &self,
+    ) -> (
+        crate::kernel::shared::BackgroundCellCallback,
+        Arc<PendingCompletions>,
+    ) {
+        let inner = Arc::downgrade(&self.inner);
+        let pending = self.completions().pending.clone();
+        let generation = pending.clone();
+        let callback = Arc::new(move |outcome: BackgroundCellOutcome| {
+            let Some(inner) = inner.upgrade() else { return };
+            if let Some(cell) = outcome.result.cell.or(outcome.detached.cell) {
+                inner.note_cell(cell);
+            }
+            let quiet = {
+                let mut queue = inner
+                    .background_cells
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let quiet = !Arc::ptr_eq(&generation, &queue.pending);
+                queue.ended.push((outcome, quiet));
+                quiet
+            };
+            if !quiet {
+                let listener = inner
+                    .background_cell_listener
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(listener) = listener {
+                    listener();
+                }
+            }
+        });
+        (callback, pending)
+    }
+
+    /// Leave reports in the queue until admission. A cancel during the
+    /// journal query wins, and an aborted foreground call consumes nothing.
+    pub(crate) async fn take_background_cells(
+        &self,
+        waking: bool,
+        signal: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Vec<BackgroundCellOutcome> {
+        let (generation, count) = {
+            let queue = self.completions();
+            if !queue.ended.iter().any(|(_, quiet)| !waking || !quiet) {
+                return Vec::new();
+            }
+            (queue.pending.clone(), queue.ended.len())
+        };
+        // A later cell or a late writer may have evicted a record after
+        // `done`. Numbers never repeat across kernels, snapshots omit `_out`.
+        let records = match self.manager().filter(ReplKernelManager::is_running) {
+            Some(manager) => manager.output_records().await,
+            None => None,
+        }
+        .unwrap_or_default();
+        let mut queue = self.completions();
+        if !Arc::ptr_eq(&generation, &queue.pending)
+            || signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Vec::new();
+        }
+        // A result added during the query may have settled *after* the
+        // record snapshot. Leave it for the next delivery, never replace
+        // its final loss counts with an earlier partial view.
+        let count = count.min(queue.ended.len());
+        let (mut keep, take): (Vec<_>, Vec<_>) = queue
+            .ended
+            .drain(..count)
+            .partition(|(_, quiet)| waking && *quiet);
+        keep.append(&mut queue.ended);
+        queue.ended = keep;
+        drop(queue);
+        take.into_iter()
+            .map(|(mut outcome, _)| {
+                let result = &mut outcome.result;
+                if !result.record_losses.evicted {
+                    match result
+                        .cell
+                        .or(outcome.detached.cell)
+                        .and_then(|n| records.get(&n))
+                    {
+                        Some(losses) => result.record_losses = *losses,
+                        None => result.record_losses.evicted = true,
+                    }
+                }
+                outcome
+            })
+            .collect()
+    }
+
+    /// A hint only: a wake rechecks and claims the reports at admission.
+    #[must_use]
+    pub fn has_background_cells(&self) -> bool {
+        self.completions().ended.iter().any(|(_, quiet)| !quiet)
+    }
+
+    /// Silence and snapshot synchronously under the caller's admission lock.
+    /// Only the slow stop runs outside it; no later prompt can be stopped.
+    pub fn stop_background_cells(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        {
+            let mut queue = self.completions();
+            queue.pending = Arc::default();
+            for (_, quiet) in &mut queue.ended {
+                *quiet = true;
+            }
+        }
+        let stop = self.manager().map(|manager| manager.stop_detached_cells());
+        async move {
+            if let Some(stop) = stop {
+                stop.await;
+            }
+        }
+    }
+
+    /// One more cell of the run, after it ran: whether the run only polls
+    /// the work in the background (see `busy_wait`), and what to do then.
+    pub fn observe_cell(&self, code: &str) -> crate::tools::busy_wait::SpinAction {
+        let background = self.has_owed_background_cells()
+            || self
+                .manager()
+                .is_some_and(|manager| manager.has_background_work());
+        self.inner
+            .polling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(code, background)
+    }
+
+    /// A new stretch of the run (a prompt, a steered message, a woken
+    /// turn): the polling streak starts over.
+    pub fn reset_polling(&self) {
+        self.inner
+            .polling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset();
+    }
+
+    /// How long a call waits for its cell by default before the cell
+    /// continues in the background (`Some(0)`: never; `None`: the tool's
+    /// default).
+    #[must_use]
+    pub fn cell_wait_ms(&self) -> Option<u64> {
+        self.inner.options.cell_wait_ms
+    }
+
+    /// Stop the cell numbered `cell` that runs in the background.
+    pub async fn stop_cell(&self, cell: u64) -> crate::kernel::manager::CellStop {
+        match self.manager() {
+            Some(manager) => manager.stop_cell(cell).await,
+            None => crate::kernel::manager::CellStop::NotRunning,
         }
     }
 
@@ -659,6 +951,12 @@ async fn start_kernel(
             "UNHARNESSED_BASH_COMMAND_PREFIX".into(),
             command_prefix.clone(),
         );
+    }
+    // Number this kernel's cells after the ones an earlier kernel of the
+    // session ran (a restored snapshot can raise it further).
+    let cell_base = inner.cell_base.load(std::sync::atomic::Ordering::SeqCst);
+    if cell_base > 0 {
+        env.insert("UNHARNESSED_CELL_BASE".into(), cell_base.to_string());
     }
     let snapshot = snapshot_dir.as_ref().map(|dir| KernelSnapshotConfig {
         path: snapshot_path_in(dir),

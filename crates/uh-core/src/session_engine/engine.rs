@@ -212,6 +212,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // snapshot is fixed for the session anyway — while the `UNHARNESSED_REQUEST_TIMING`
     // env half stays live inside the wrappers' per-request check.
     let request_timing_settings = settings.get_request_timing();
+    // `pythonCellTimeoutMs`: how long an ipython call waits for its cell.
+    let python_cell_timeout_ms = settings.get_python_cell_timeout_ms();
     // `enableSkillCommands`: whether `/skill:<name>` expands (read once,
     // like the skills it expands against).
     let skill_commands = settings.get_enable_skill_commands();
@@ -351,7 +353,21 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             config.on_background_work_settled.clone(),
         )),
         on_unavailable_skills,
+        python_cell_timeout_ms,
     );
+    // A cell that ends in the background wakes an idle session with its report.
+    {
+        let wakes = Arc::clone(&wakes);
+        provisioner.set_background_cell_listener(Some(Arc::new(move || wakes.poke())));
+    }
+    // A resumed conversation already shows cell numbers: a kernel of this
+    // session numbers its cells after them, even when the snapshot it
+    // revives is older than the last results (a crash before the snapshot).
+    if let Some(cell) =
+        super::runtime_wiring::last_cell_shown(wiring.session.lock().await.retained_entries())
+    {
+        provisioner.note_cell(cell);
+    }
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == "ipython") {
         let definition = crate::tools::ipython::create_ipython_tool_definition(
@@ -544,6 +560,19 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     });
 
     let agent = Arc::new(agent);
+    // A message steered into the running turn ends a call's wait on a long
+    // cell (the cell keeps running; its result comes later), so the turn
+    // takes the message now instead of after the cell.
+    {
+        let weak = Arc::downgrade(&agent);
+        let wake = crate::kernel::cell_wake::CellWake::new(Some(Arc::new(move || {
+            weak.upgrade()
+                .is_some_and(|agent| agent.has_queued_steering())
+        })));
+        let notify = wake.clone();
+        agent.set_steer_listener(Some(Arc::new(move || notify.request())));
+        provisioner.set_cell_wake(Some(wake));
+    }
     let mut session = AgentSession::from_session_arc(
         agent.clone(),
         wiring.session.clone(),
@@ -632,6 +661,21 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                     }
                     Ok(())
                 })
+            })
+            .await;
+    }
+    // A message that is not the model's (a prompt, a steered message, a
+    // woken turn's notice) starts the polling streak over (`busy_wait`).
+    {
+        let provisioner = std::sync::Arc::downgrade(&provisioner);
+        agent
+            .subscribe(move |event, _signal| {
+                if crate::tools::busy_wait::should_reset_spin_detector(&event) {
+                    if let Some(provisioner) = provisioner.upgrade() {
+                        provisioner.reset_polling();
+                    }
+                }
+                Box::pin(async { Ok(()) })
             })
             .await;
     }

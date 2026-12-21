@@ -1,13 +1,16 @@
 //! Event dispatch: kernel protocol events routed to streams, display updates,
 //! and background output buffers.
 
+use std::sync::atomic::Ordering;
+
+use super::requests::push_background_output;
+#[cfg(test)]
+use super::MAX_BACKGROUND_OUTPUT_CHARS;
 use super::{
-    append_truncated, lock, parse_attachment_display, parse_diff_display, Arc, Event, ExecBuffers,
-    ExecuteStatus, Guarded, Inner, KernelChange, KernelError, StreamName, Value,
-    ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME, DIFF_DISPLAY_MIME,
-    MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS,
+    lock, parse_attachment_display, parse_diff_display, Arc, Event, ExecBuffers, ExecuteStatus,
+    Guarded, Inner, KernelChange, KernelError, StreamName, Value, ATTACHMENT_DISPLAY_MIME,
+    BASH_ACTIVITY_DISPLAY_MIME, DIFF_DISPLAY_MIME, MAX_ATTACHMENT_DATA_CHARS,
 };
-use std::fmt::Write as _;
 
 // ---------------------------------------------------------------------------
 // Event dispatch
@@ -69,8 +72,7 @@ impl Inner {
                 self.route_stream(id.as_deref(), StreamName::Stderr, &text);
             }
             Event::Result { id, text } => {
-                let execution = lock(&self.guarded).active_execution.clone();
-                if let Some(execution) = execution.filter(|e| e.request_id == id) {
+                if let Some(execution) = self.execution_for(&id) {
                     lock(&execution.buffers).result = Some(text);
                 }
             }
@@ -80,8 +82,8 @@ impl Inner {
                 evalue,
                 traceback,
             } => {
-                let execution = lock(&self.guarded).active_execution.clone();
-                match (execution.filter(|e| Some(&e.request_id) == id.as_ref()), id) {
+                let execution = id.as_deref().and_then(|id| self.execution_for(id));
+                match (execution, id) {
                     (Some(execution), _) => {
                         let mut buffers = lock(&execution.buffers);
                         buffers.error = Some(KernelError {
@@ -107,8 +109,10 @@ impl Inner {
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("error");
-                let execution = lock(&self.guarded).active_execution.clone();
-                if let Some(execution) = execution.filter(|e| e.request_id == id) {
+                if let Some(execution) = self.execution_for(&id) {
+                    if let Some(cell) = fields.get("cell").and_then(Value::as_u64) {
+                        *lock(&execution.cell) = Some(cell);
+                    }
                     {
                         let mut buffers = lock(&execution.buffers);
                         buffers.done_fields = Some(fields.clone());
@@ -139,52 +143,33 @@ impl Inner {
         }
     }
 
-    /// stdout/stderr events: attributed to the active execution when the id
-    /// matches, otherwise buffered as background output.
+    /// stdout/stderr events: attributed to the running request the id names
+    /// (one the caller waits for, or a cell in the background), otherwise
+    /// buffered as background output.
     fn route_stream(&self, id: Option<&str>, stream: StreamName, text: &str) {
-        let execution = lock(&self.guarded).active_execution.clone();
-        let Some(execution) = execution.filter(|e| Some(e.request_id.as_str()) == id) else {
-            // Unowned output (null id, or another cell's id): never merge it
-            // into the active cell's streams; buffer it as background output.
+        let Some(execution) = id.and_then(|id| self.execution_for(id)) else {
+            // Unowned output (null id, or a finished cell's id): never merge it
+            // into a running cell's streams; buffer it as background output.
             self.append_background_output(text);
             return;
         };
-        let mut buffers = lock(&execution.buffers);
-        let ExecBuffers {
-            stdout,
-            stdout_chars,
-            stdout_truncated,
-            stderr,
-            stderr_chars,
-            stderr_truncated,
-            ..
-        } = &mut *buffers;
-        match stream {
-            StreamName::Stdout => append_truncated(
-                stdout,
-                stdout_truncated,
-                stdout_chars,
-                text,
-                execution.max_chars,
-            ),
-            StreamName::Stderr => append_truncated(
-                stderr,
-                stderr_truncated,
-                stderr_chars,
-                text,
-                execution.max_chars,
-            ),
+        {
+            let mut buffers = lock(&execution.buffers);
+            let max_chars = execution.max_chars;
+            match stream {
+                StreamName::Stdout => buffers.stdout.push(text, max_chars),
+                StreamName::Stderr => buffers.stderr.push(text, max_chars),
+            }
         }
-        drop(buffers);
-        if let Some(on_stream) = &execution.opts.on_stream {
+        let on_stream = lock(&execution.on_stream).clone();
+        if let Some(on_stream) = on_stream {
             on_stream(text, stream);
         }
     }
 
     /// display events: diffs and attachments of the live cell.
     fn dispatch_display(&self, id: Option<&str>, data: &Value) {
-        let execution = lock(&self.guarded).active_execution.clone();
-        let Some(execution) = execution.filter(|e| Some(e.request_id.as_str()) == id) else {
+        let Some(execution) = id.and_then(|id| self.execution_for(id)) else {
             return;
         };
         let mut buffers = lock(&execution.buffers);
@@ -199,14 +184,13 @@ impl Inner {
         {
             Some(Err(_)) => {
                 buffers.attachment_oversized = true;
-                if !buffers.stderr.is_empty() {
-                    buffers.stderr.push('\n');
-                }
-                let _ = write!(
-                    buffers.stderr,
-                    "attachment dropped: exceeds {MAX_ATTACHMENT_DATA_CHARS} base64 chars"
+                let max_chars = execution.max_chars;
+                buffers.stderr.push_note(
+                    &format!(
+                        "attachment dropped: exceeds {MAX_ATTACHMENT_DATA_CHARS} base64 chars"
+                    ),
+                    max_chars,
                 );
-                buffers.stderr_chars = buffers.stderr.chars().count();
                 buffers.status = ExecuteStatus::Error;
             }
             Some(Ok(attachment)) => buffers.attachments.push(attachment),
@@ -214,51 +198,64 @@ impl Inner {
         }
     }
 
-    /// Unattributed stream text: attached to the active cell's background
-    /// buffer, or held for the next cell when the kernel is idle.
+    /// Unattributed stream text (raw fd writes, user threads): attached to
+    /// the background buffer of the user cell the caller waits for, else of
+    /// the newest cell in the background (most likely its writer, and its
+    /// report or the result that carries it shows it), else held for the
+    /// next user cell's result. An internal request (a snapshot) never takes
+    /// it: its result shows nothing. Past its cap it keeps its head and its
+    /// tail.
     fn append_background_output(&self, text: &str) {
         if text.is_empty() {
             return;
         }
-        let execution = lock(&self.guarded).active_execution.clone();
-        if let Some(execution) = execution {
+        let owner = {
+            let g = lock(&self.guarded);
+            g.active_executions
+                .iter()
+                .find(|execution| {
+                    !execution.detached.load(Ordering::SeqCst) && !execution.opts.internal
+                })
+                .or_else(|| {
+                    g.active_executions
+                        .iter()
+                        .rev()
+                        .find(|execution| execution.detached.load(Ordering::SeqCst))
+                })
+                .cloned()
+        };
+        if let Some(execution) = owner {
             let mut buffers = lock(&execution.buffers);
-            if buffers.background_output_chars >= MAX_BACKGROUND_OUTPUT_CHARS {
-                buffers.background_output_truncated = true;
-                return;
-            }
             let ExecBuffers {
                 background_output,
                 background_output_truncated,
                 background_output_chars,
+                background_tail,
                 ..
             } = &mut *buffers;
-            append_truncated(
+            push_background_output(
                 background_output,
                 background_output_truncated,
                 background_output_chars,
+                background_tail,
                 text,
-                MAX_BACKGROUND_OUTPUT_CHARS,
             );
             return;
         }
         let mut g = lock(&self.guarded);
-        if g.pending_background_output_chars >= MAX_BACKGROUND_OUTPUT_CHARS {
-            g.pending_background_output_truncated = true;
-            return;
-        }
         let Guarded {
             pending_background_output,
             pending_background_output_truncated,
             pending_background_output_chars,
+            pending_background_tail,
             ..
         } = &mut *g;
-        append_truncated(
+        push_background_output(
             pending_background_output,
             pending_background_output_truncated,
             pending_background_output_chars,
+            pending_background_tail,
             text,
-            MAX_BACKGROUND_OUTPUT_CHARS,
         );
     }
 }

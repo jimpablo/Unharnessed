@@ -266,6 +266,11 @@ impl Inner {
         }
         {
             let mut g = lock(&self.guarded);
+            // A teardown that landed during the handshake owns the kernel
+            // now: only this start's own Starting may become Running.
+            if g.start_generation != generation || g.state != KernelState::Starting {
+                return Err(anyhow!("Kernel was disposed during startup"));
+            }
             g.state = KernelState::Running;
             // The freshness memo describes the namespace of the kernel
             // that committed it: a freshly started kernel has no committed
@@ -466,6 +471,13 @@ impl Inner {
             }
             // append_diagnostic re-locks `guarded`, so it must run OUTSIDE
             // this lock scope (a std Mutex is not reentrant).
+            // A protocol repair killing this child owns the exit: it runs
+            // cleanup and settles the state itself, and the kernel must not
+            // read as defunct meanwhile.
+            if lock(&inner.guarded).discarding {
+                live_kernels::remove(&inner);
+                return;
+            }
             let was_live = {
                 let mut g = lock(&inner.guarded);
                 let was_live = g.state != KernelState::Shutdown;

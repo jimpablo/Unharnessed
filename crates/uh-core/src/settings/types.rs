@@ -216,6 +216,10 @@ pub struct Settings {
     /// Log per-request provider timing phases to the diagnostic log (TS
     /// `requestTiming`; unset means OFF, exactly the TS default).
     pub request_timing: Option<bool>,
+    /// How long an `ipython` call waits for its cell, by default, before the
+    /// cell continues in the background, in milliseconds (`0`: never in the
+    /// background, a call waits for its cell to end). Unset: 60 s.
+    pub python_cell_timeout_ms: Option<u64>,
     /// Unknown keys survive load/save round-trips (forward compatibility).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,

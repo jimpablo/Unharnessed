@@ -150,6 +150,12 @@ impl AcpSession {
         self.engine.wakes().poke();
     }
 
+    /// Stop the session's cells running in the background, quietly (a
+    /// cancel while no turn runs): no turn starts for their outcomes.
+    pub fn stop_background_cells(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.engine.stop_background_cells()
+    }
+
     pub fn cancel_requested(&self) -> bool {
         self.cancel_requested.load(Ordering::SeqCst)
     }
@@ -492,6 +498,14 @@ fn project_event(event: &AgentEvent) -> Vec<AcpEngineEvent> {
             tool_call_id: tool_call_id.clone(),
             tool_name: tool_name.clone(),
             args: args.clone(),
+        }],
+        AgentEvent::ToolExecutionUpdate {
+            tool_call_id,
+            partial_result,
+            ..
+        } => vec![AcpEngineEvent::ToolExecutionUpdate {
+            tool_call_id: tool_call_id.clone(),
+            partial_result: serde_json::to_value(partial_result).unwrap_or(Value::Null),
         }],
         AgentEvent::ToolExecutionEnd {
             tool_call_id,

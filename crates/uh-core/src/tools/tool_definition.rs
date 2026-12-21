@@ -66,6 +66,9 @@ pub struct ToolExecutionResult {
     pub content: Vec<ToolContentBlock>,
     pub details: Option<serde_json::Value>,
     pub is_error: bool,
+    /// The turn ends after this tool batch (when every result of the batch
+    /// asks it), without another model call.
+    pub terminate: bool,
 }
 
 impl ToolExecutionResult {
@@ -74,6 +77,7 @@ impl ToolExecutionResult {
             content: vec![ToolContentBlock::text(text)],
             details: None,
             is_error: false,
+            terminate: false,
         }
     }
 }

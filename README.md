@@ -85,6 +85,9 @@ The kernel is a CPython process (`unharnessed-runtime`, Python 3.11+) in a [uv](
 - **One persistent `__main__` namespace** on one asyncio loop. Cells compile with `PyCF_ALLOW_TOP_LEVEL_AWAIT`, so `await` works at top level, and tasks a cell starts keep running between cells.
 - **Output is attributed to the cell that wrote it**, even from an asyncio task the cell spawned. Raw fd writes (subprocesses, C extensions) are shipped separately and never misattributed.
 - **The trailing expression is the result**, Jupyter style, capped at 1 MiB of `repr`.
+- **What a cell printed stays in the kernel**, as `_out[N]` (`.stdout`, `.stderr`, `.result`, `.error`; `_out[-1]` is the previous cell), up to 4 Mi characters per part (its head and its tail past that) and the latest 200 cells. So a result shows at most 30,000 characters of cell output in all, the reports of cells that ended in the background included: past that, each part keeps its head and its tail and names where the rest is (and how much of it the kernel did not keep), and the model slices it there instead of running the cell again. Progress bars show their last state, color codes are dropped, and a line repeated many times becomes a count.
+- **A cell that runs past its wait continues in the background**: after 60 seconds (the `pythonCellTimeoutMs` setting changes it, `0` keeps every cell in its call; or the call's `timeout`, 1 to 180), or as soon as you send a message to the running turn, the result returns what the cell printed so far, and the cell keeps running. Its output shows in the client while it runs. The next cell runs beside it while it waits on an `await`; the result comes with a later call, or wakes the session (see [Wake-ups](#wake-ups)), images included. `stop_cell` stops it. A cell whose own code keeps the kernel blocked for 5 seconds after the stop restarts the kernel, even when the interrupt cannot reach it (native code, or a blocking call on Windows); one that took its interrupt gets 10 seconds to clean up on a responsive loop. A cell that waits for another cell's blocking code (a callback that cell scheduled included) to let go is reported as such, nothing restarted, and so is a kernel that native code holding Python's GIL keeps from answering. A cell numbered once keeps its number, even across a crash and a resume. Stopping the conversation stops its background cells without waking the agent: even reports already waiting are saved for the next explicit `ipython` call.
+- **A run that only polls work in the background is told to stop**: at the fourth cell in a row that only sleeps, prints a constant or checks a handle while work runs in the background, the result says so; at the sixth, the turn ends. The work goes on, and its end wakes the session.
 - **Interrupts are real**: `KeyboardInterrupt` lands in the running cell, whether it is in sync code or suspended on an `await`.
 - **Pre-installed**: `requests`, `httpx`, `pandas`, `numpy`, `scipy`, `bs4`, `lxml`, `pydantic`, `pyyaml`, ... The model adds more with `uv pip install`, and runs your project through its own environment (`uv run`, `.venv/bin/python`), never by polluting the kernel.
 
@@ -224,11 +227,12 @@ The harness snapshots the git worktree before each gate run: a gate that failed 
 
 ## Wake-ups
 
-An idle session doesn't need you to start its next turn. Three events do it:
+An idle session doesn't need you to start its next turn. Four events do it:
 
 1. **A background `bash()` ends** after the cell that started it. The model gets `[bash-done pid:… exit:…]` and picks up from there: start a 20-minute build, end the turn, get woken when it's done.
-2. **A goal's backoff ends**, or its wait on a running command does.
-3. **A provider quota resets** (see [Providers and failover](#providers-and-failover)).
+2. **A cell that continued in the background ends** after the turn did. The model gets `[Cell N ended in the background …]` and the cell's output.
+3. **A goal's backoff ends**, or its wait on a running command does.
+4. **A provider quota resets** (see [Providers and failover](#providers-and-failover)).
 
 In VS Code and ACP, the agent starts the turn itself and streams it like any other. With `-p`, the process waits for them before exiting, at most `--background-wait-ms` per wait (10 minutes by default, `0` for no wait), then kills what is still running.
 

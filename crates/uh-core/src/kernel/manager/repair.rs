@@ -235,6 +235,9 @@ impl Inner {
                     run_slot.finish(
                         (!ok).then(|| anyhow!("Kernel bootstrap failed after protocol repair")),
                     );
+                    // Settled: a later discard needs a reprovision of its own,
+                    // not this finished one's outcome.
+                    *lock(&inner.rebootstrap_memo) = None;
                 });
                 *memo = Some(slot.clone());
                 slot
@@ -292,10 +295,14 @@ impl Inner {
             g.pending_rebootstrap = true;
             g.pending_restore = true;
             g.state = KernelState::Shutdown;
+            // Not defunct: the repair settles at Idle below.
+            g.discarding = true;
         }
         live_kernels::remove(self);
         self.cleanup_resources(Signal::Kill);
-        lock(&self.guarded).state = KernelState::Idle;
+        let mut g = lock(&self.guarded);
+        g.state = KernelState::Idle;
+        g.discarding = false;
     }
 
     fn finish_failed_protocol_repair(&self, owner: &Arc<RepairOwner>, error: Option<String>) {

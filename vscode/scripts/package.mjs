@@ -10,7 +10,7 @@
 //   bin/unharnessed           the agent, and beside it what it looks for there:
 //   bin/unharnessed-runtime/  the kernel's Python package
 //   bin/skills/               the built-in skills
-// Of the runtime and the skills, the files git tracks are shipped.
+// Ship tracked files plus the required output journal (also in a local build).
 // The .vsix lands in vscode/, named unharnessed-<target>-<version>.vsix.
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -59,7 +59,10 @@ try {
   copyFileSync(built, join(bin, exe));
   chmodSync(join(bin, exe), 0o755);
   const tracked = execFileSync("git", ["ls-files", "-z", "--", "unharnessed-runtime/pyproject.toml", "unharnessed-runtime/src", "skills"], { cwd: repo, encoding: "utf8" });
-  for (const file of tracked.split("\0").filter(Boolean)) {
+  // Same explicit runtime dependency as scripts/unharnessed-package.sh.
+  const files = new Set(tracked.split("\0").filter(Boolean));
+  files.add("unharnessed-runtime/src/rlm/outputs.py");
+  for (const file of files) {
     mkdirSync(dirname(join(bin, file)), { recursive: true });
     cpSync(join(repo, file), join(bin, file));
   }

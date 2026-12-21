@@ -144,7 +144,7 @@ impl Inner {
         }
     }
 
-    fn is_running_state(&self) -> bool {
+    pub(crate) fn is_running_state(&self) -> bool {
         lock(&self.guarded).state == KernelState::Running
     }
 
@@ -509,8 +509,15 @@ impl Inner {
         // snapshot and stall dispose.
         lock(&self.guarded).flushing_snapshot_for_dispose = true;
         async {
-            if lock(&self.guarded).active_execution.is_some() {
-                let _ = self.interrupt(None).await;
+            // Every running cell stops, the ones in the background included:
+            // the final snapshot must not wait on work nobody will read.
+            let running: Vec<String> = lock(&self.guarded)
+                .active_executions
+                .iter()
+                .map(|execution| execution.request_id.clone())
+                .collect();
+            for request_id in running {
+                let _ = self.interrupt(Some(&request_id)).await;
             }
             // Wait for the execution queue to drain, bounded by the snapshot
             // execution timeout.

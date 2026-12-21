@@ -11,7 +11,7 @@
 #   unharnessed/unharnessed-runtime/   the kernel's Python package
 #   unharnessed/skills/                the built-in skills
 #   unharnessed/LICENSE
-# Of the runtime and the skills, the files git tracks are shipped.
+# Ship tracked files plus the required output journal (also in a local build).
 # It writes <out-dir>/unharnessed-<target>.tar.gz and, beside it, its
 # .sha256. The version is the extension's (vscode/package.json), whose
 # release the archive is attached to.
@@ -81,6 +81,10 @@ printf '{"name":"unharnessed","version":"%s"}\n' "$version" > "$app/package.json
   mkdir -p "$app/$(dirname -- "$file")"
   cp "$repo/$file" "$app/$file"
 done
+# An unstaged runtime module must not silently break a local archive. Keep
+# the allow-list narrow: never copy arbitrary untracked files or caches.
+journal=unharnessed-runtime/src/rlm/outputs.py
+[ -f "$app/$journal" ] || cp "$repo/$journal" "$app/$journal"
 [ -f "$app/unharnessed-runtime/pyproject.toml" ] || { echo "the kernel's runtime is not among the files git tracks" >&2; exit 1; }
 
 archive=unharnessed-$target.tar.gz

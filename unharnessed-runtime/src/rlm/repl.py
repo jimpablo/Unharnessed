@@ -7,17 +7,23 @@ next to this file. Cells execute with top-level await in one persistent
 
 from __future__ import annotations
 
+import _thread
 import ast
 import asyncio
 import codecs
 import contextvars
 import ctypes
+import functools
 import inspect
 import io
+import itertools
 import json
 import linecache
 import os
+import pickle
 import platform
+import select
+import selectors
 import signal
 import sys
 import tempfile
@@ -26,10 +32,12 @@ import time
 import traceback
 import types
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .bash import _kill_live_handles
+from .outputs import LOG as outputs
 
 PROTOCOL_VERSION = 3
 
@@ -44,10 +52,15 @@ _SNAPSHOT_MAGIC = b"UNHARNESSED-KERNEL-SNAPSHOT-V1\n"
 # before its per-execution truncation, and raw fd writes already arrive as
 # 64 KiB pump chunks.
 _STREAM_FRAME_TEXT_CAP = 64 * 1024
-# The host truncates results at a smaller per-execution maxChars, so this only
-# bounds a pathological repr or exception text in transit.
+# The host cuts results at a smaller per-execution maxChars, so this only
+# bounds a pathological repr or exception text in transit: past it the frame
+# keeps the head, and the done event carries the end (`result_tail`,
+# `error_tail`: an exception names its failure last). `_out` keeps the full
+# text, within its own caps.
 _RESULT_TEXT_CAP = 1_048_576
 _RESULT_TRUNCATION_MARKER = f"\n[... result truncated at {_RESULT_TEXT_CAP} characters ...]"
+# The end of a capped text the done event carries.
+_RESULT_TAIL_CHARS = 65_536
 # Oversized display and host_request payloads fail the cell instead of wedging host memory.
 _PAYLOAD_CAP = 16 * 1024 * 1024
 
@@ -55,6 +68,13 @@ _PAYLOAD_CAP = 16 * 1024 * 1024
 _ALWAYS_SKIP = {"rlm", "mcp", "bash", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
 # IPython-injected names that may appear in a snapshot payload; never restored.
 _RESTORE_SKIP = {"In", "Out", "get_ipython"}
+# The snapshot record that carries the cell counter, so a revived kernel goes
+# on numbering where the saved one stopped: a `<cell-N>` or `_out[N]` the
+# conversation names never comes back as another cell.
+_CELL_COUNTER_RECORD = "_unharnessed_cell_counter"
+_CELL_COUNTER_RECORD_NAME = _CELL_COUNTER_RECORD.encode()
+# A pickled int is a few bytes: a bigger counter record is not one.
+_CELL_COUNTER_RECORD_MAX = 64
 # The target of the last successful snapshot, remembered so an EOF shutdown
 # (the host process died without a graceful dispose) can flush the final
 # namespace before exit. `None` until this process has committed a snapshot:
@@ -63,6 +83,9 @@ _RESTORE_SKIP = {"In", "Out", "get_ipython"}
 _last_snapshot_target: dict[str, Any] | None = None
 
 _protocol_fd: int = -1
+# The host's stderr before _setup_fds captures fd 2: the only channel that can
+# report a dropped protocol frame without feeding it back into the protocol.
+_host_stderr_fd: int = -1
 _write_lock = threading.Lock()
 _loop: asyncio.AbstractEventLoop | None = None
 _serve_task: asyncio.Task[Any] | None = None
@@ -71,43 +94,196 @@ _user_ns: dict[str, Any] | None = None
 
 
 class _CellExecution:
-    def __init__(self) -> None:
+    """One running cell, in the context of its code and of every task it starts."""
+
+    def __init__(self, rid: str | None = None, number: int | None = None) -> None:
         self.finished = asyncio.Event()
+        self.handle_tail = False
         self.owner: asyncio.Task[Any] | None = None
+        self.rid = rid
+        self.number = number
+
+
+class _Exec:
+    """One execute request from its receipt to its done.
+
+    `waiting` until its handler starts it (`running`), unless it is refused
+    (`refused`: blocking code held the kernel too long) or stopped while it
+    waited (`cancelled`) first: the state changes under `_interrupt_lock`,
+    so exactly one of them sends the request's error and done, and a request
+    refused or stopped never runs later. `number` is its cell number, given
+    when it starts, or earlier when the host asks to know it (`cells`).
+    """
+
+    __slots__ = ("number", "rid", "started", "state")
+
+    def __init__(self, rid: str) -> None:
+        self.rid = rid
+        self.state = "waiting"
+        self.number: int | None = None
+        self.started = threading.Event()
 
 
 # Asyncio tasks copy cell context at creation, so detached tasks retain their
 # output attribution and completion barrier. Threads start with a fresh context.
-_current_cell: contextvars.ContextVar[str | None] = contextvars.ContextVar("_current_cell", default=None)
 _current_cell_execution: contextvars.ContextVar[_CellExecution | None] = contextvars.ContextVar(
     "_current_cell_execution", default=None
 )
-_active: dict[str, Any] = {"task": None, "rid": None, "interrupted": False}
+
+
+def _current_execution() -> _CellExecution | None:
+    """Use the creator, not an arbitrary Context.run or context= argument.
+
+    Keep the execution itself: even a late write by an orphan whose request
+    id was reused must go to the original cell number. A copied context is
+    still useful off the loop thread (e.g. asyncio.to_thread).
+    """
+    if _loop is not None and threading.current_thread() is threading.main_thread():
+        task = asyncio.current_task(_loop)
+        if task is not None:
+            execution = _task_owners.get(task)
+            if execution is not None:
+                return execution
+        elif _callback_execution is not None:
+            return _callback_execution
+    return getattr(_worker, "execution", None) or _current_cell_execution.get()
+
+
+def _current_cell_number() -> int | None:
+    execution = _current_execution()
+    return None if execution is None else execution.number
+
+
+# What each cell printed (`outputs`): `_out[N]` in the cells' namespace;
+# `_out[-1]` skips the cell that asks.
+outputs.current_cell = _current_cell_number
+# Running cell body tasks by request id, oldest first. A backgrounded cell
+# keeps its entry while a newer cell runs beside it; both share the loop at
+# await points. (`_active` is the one-request view of it, see `_ReplModule`.)
+_running_cells: dict[str, asyncio.Task[Any]] = {}
+_interrupted: set[str] = set()
 _cell_counter = 0
 _pending_host: dict[str, "asyncio.Future[dict[str, Any]]"] = {}
 # Set on the loop thread once stdin hits EOF or a shutdown request arrives; no
 # host reply can arrive after that, so waiting (and future) host_request calls fail.
 _host_closed = False
 
+# In-flight dedicated-lane MCP status requests: the serve loop hands them off
+# instead of awaiting them inline, so a hanging server bounds its own request
+# while the execution queue stays free for the user's cells. Shutdown cancels
+# the set before closing the MCP registry.
+_mcp_status_tasks: "set[asyncio.Task[None]]" = set()
+
 # Interrupt bookkeeping shared between the reader thread and the loop thread.
 _interrupt_lock = threading.Lock()
 _inflight: set[str] = set()
 _pending_interrupts: dict[str, Any] = {"ids": set(), "any": False}
-_sigint_target: str | None = None
+# Requests whose interrupt the SIGINT handler delivers, each with the number
+# of its latest interrupt request. Several, not one slot: the host can stop
+# several running cells at once, and SIGINTs sent before the handler runs
+# coalesce into one handler call.
+_sigint_targets: dict[str, int] = {}
+# The number of the interrupt request the handler last delivered, by request
+# id: a delivered interrupt (a cancel the task took, a KeyboardInterrupt
+# raised into its code) is never delivered again by a later SIGINT, say one
+# that stops another cell; only a new request for that cell is. Written by
+# the handler alone, so it needs no lock; `_finish_locked` forgets the id.
+_sigint_delivered: dict[str, int] = {}
+# Signal dispatch, a direct raise into the target's code and the loop turn
+# after a cancel are distinct. A child may catch a direct KeyboardInterrupt
+# and keep blocking the parent whose cancel still awaits that very child.
+_interrupt_raised: dict[str, int] = {}
+_cancel_resumed: dict[str, int] = {}
+_interrupt_requests = itertools.count(1)
 _finishing_rid: str | None = None
-_handoff_interrupted = False
+_handoff_rids: set[str] = set()
+# Execute handlers run as tasks so a new cell can start while a backgrounded
+# one waits at an await point; shutdown cancels the set.
+_cell_tasks: "set[asyncio.Task[None]]" = set()
+# The request each wrapper task in `_cell_tasks` handles: names the cell
+# whose finishing (its result's repr, the output drain) holds the loop.
+_wrapper_rids: weakref.WeakKeyDictionary[asyncio.Task[Any], str] = weakref.WeakKeyDictionary()
+# The request behind each running (or reserved) cell's number (its
+# `<cell-N>` code file): names the cell that holds the kernel in a
+# KernelBusy refusal, and answers `cells`.
+_cell_numbers: dict[int, str] = {}
+# Execute requests by id, from receipt to done (see `_Exec`).
+_execs: dict[str, _Exec] = {}
+# Authoritative on the loop, independent of user-supplied Context objects.
+_task_owners: weakref.WeakKeyDictionary[asyncio.Task[Any], _CellExecution] = weakref.WeakKeyDictionary()
+_callback_execution: _CellExecution | None = None
+# How long a new cell waits for blocking cell code to let go of the loop
+# thread before the kernel refuses it.
+_SYNC_CELL_ADMISSION_WAIT_S = 5.0
+_KERNEL_BUSY_SYNC_CELL = (
+    "cell {holder} is running blocking code and holds the kernel, so this cell did not run. "
+    "Wait for cell {holder} to finish, or pass stop_cell={holder} to stop it and run this cell."
+)
+_KERNEL_BUSY_UNKNOWN_CELL = (
+    "a running cell is executing blocking code and holds the kernel, so this cell did not run. "
+    "Wait for it to finish, or pass stop_cell with its number to stop it and run this cell."
+)
 
 
-def _send(event: dict[str, Any]) -> None:
-    """Write one protocol frame; the locked single write keeps frames atomic."""
+def _send(event: dict[str, Any], on_sent: Callable[[], None] | None = None) -> None:
+    """Write one protocol frame; the locked single write keeps frames atomic.
+
+    `on_sent` runs once the whole frame is written, still inside the masked
+    section: a record of what was sent (`_out`) can never miss a frame the
+    host got, or keep one it never got, whatever interrupt lands around it.
+
+    The frame is atomic against the interrupt path too: SIGINT is blocked on
+    the main thread for the write, so an interrupt that arrives meanwhile
+    stays pending and lands after the last byte. Without that mask, a
+    KeyboardInterrupt raised inside the write loop leaves a partial frame on
+    the wire, and the next frame's bytes complete a corrupt line that the host
+    answers by replacing the kernel. The interrupt path targets the main
+    thread, so other threads need no mask; platforms without
+    `pthread_sigmask` (Windows) park the Python SIGINT handler across the
+    write and re-deliver a deferred interrupt once the frame is out.
+    """
     data = (json.dumps(event, separators=(",", ":")) + "\n").encode()
+    on_main = threading.current_thread() is threading.main_thread()
+    mask_sigint = on_main and hasattr(signal, "pthread_sigmask")
+    defer_sigint = on_main and not mask_sigint and hasattr(signal, "signal") and hasattr(signal, "SIGINT")
+    deferred = False
+    deferred_frame: types.FrameType | None = None
+    previous_handler: Any = None
     with _write_lock:
         view = memoryview(data)
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}) if mask_sigint else None
+        if defer_sigint:
+
+            def _defer_sigint(signum: int, frame: types.FrameType | None) -> None:
+                nonlocal deferred, deferred_frame
+                deferred = True
+                deferred_frame = frame
+
+            previous_handler = signal.signal(signal.SIGINT, _defer_sigint)
         try:
             while view:
                 view = view[os.write(_protocol_fd, view) :]
-        except OSError:
-            pass
+        except OSError as err:
+            try:
+                os.write(_host_stderr_fd, f"rlm.repl: dropped protocol frame: {err}\n".encode())
+            except OSError:
+                pass
+        else:
+            if on_sent is not None:
+                try:
+                    on_sent()
+                except Exception:  # noqa: BLE001, S110 - the record must never break the protocol write
+                    pass
+        finally:
+            if previous_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            if defer_sigint and previous_handler is not None:
+                signal.signal(signal.SIGINT, previous_handler)
+    if deferred:
+        if callable(previous_handler):
+            previous_handler(signal.SIGINT, deferred_frame)
+        elif previous_handler is not getattr(signal, "SIG_IGN", None):
+            _thread.interrupt_main()
 
 
 def _check_payload(event: str, data: dict[str, Any]) -> None:
@@ -131,7 +307,7 @@ def emit(data: dict[str, Any]) -> None:
     if not isinstance(data, dict) or not data or not all(isinstance(k, str) for k in data):
         raise TypeError("emit() requires a non-empty dict keyed by MIME type strings")
     _check_payload("display", data)
-    _send({"event": "display", "id": _current_cell.get(), "data": data})
+    _send({"event": "display", "id": current_cell_id(), "data": data})
 
 
 def is_active() -> bool:
@@ -139,20 +315,449 @@ def is_active() -> bool:
     return _protocol_fd >= 0
 
 
+def current_cell_id() -> str | None:
+    """The id of the cell whose code (or a task it started) is running here."""
+    execution = _current_execution()
+    return execution.rid if execution is not None else None
+
+
+def note_handle_tail() -> None:
+    """Disambiguate a BashHandle probe from e.g. pandas.DataFrame.tail()."""
+    execution = _current_execution()
+    if execution is not None:
+        execution.handle_tail = True
+
+
 def current_cell_completion_context() -> tuple[asyncio.Event, asyncio.Task[Any] | None] | None:
     """Return the calling cell's completion barrier and owning execution task."""
-    execution = _current_cell_execution.get()
+    execution = _current_execution()
     if execution is None:
         return None
     return execution.finished, execution.owner
 
 
 def active_cell_task() -> asyncio.Task[Any] | None:
-    """The cell body task executing right now, or None between cells (global
-    state, not the cell contextvar — detached tasks keep stale context copies)."""
+    """A live cell body task, the newest when cells run side by side, or None
+    between cells (global state, not the cell contextvar — detached tasks keep
+    stale context copies)."""
     with _interrupt_lock:
-        task = _active["task"]
-    return task if isinstance(task, asyncio.Task) and not task.done() else None
+        tasks = list(_running_cells.values())
+    return next((task for task in reversed(tasks) if not task.done()), None)
+
+
+def _cell_number(filename: str) -> int | None:
+    """The N of a `<cell-N>` code file name, or None for any other file."""
+    if filename.startswith("<cell-") and filename.endswith(">"):
+        digits = filename[6:-1]
+        if digits.isdigit():
+            return int(digits)
+    return None
+
+
+def _main_thread_frames() -> list[types.FrameType]:
+    """The loop thread's Python frames, innermost first.
+
+    Read from another thread, so the answer is a snapshot: a cell waiting at
+    an await point has no frame there; a cell running synchronous code (or
+    blocked in a sync call) does.
+    """
+    frames: list[types.FrameType] = []
+    frame = sys._current_frames().get(threading.main_thread().ident)  # noqa: SLF001
+    while frame is not None:
+        frames.append(frame)
+        frame = frame.f_back
+    return frames
+
+
+def _loop_cell_numbers(frames: list[types.FrameType] | None = None) -> list[int]:
+    """The cell numbers of the `<cell-N>` frames on the loop thread's stack,
+    innermost first: where the code that runs there was written, which is
+    not always the cell that runs it (a function another cell defined)."""
+    if frames is None:
+        frames = _main_thread_frames()
+    return [number for number in (_cell_number(frame.f_code.co_filename) for frame in frames) if number is not None]
+
+
+# The loop waits for events in its selector (`select`), or in the proactor's
+# `_poll` on Windows, called from the loop's `_run_once`.
+_SELECTOR_FILE = os.path.abspath(selectors.__file__)
+_RUN_ONCE_CODE = getattr(getattr(asyncio.base_events.BaseEventLoop, "_run_once", None), "__code__", None)
+# Every loop callback runs inside `Handle._run`, whose `self` is the handle:
+# its context names the cell that scheduled it.
+_HANDLE_RUN_CODE = getattr(getattr(asyncio.events.Handle, "_run", None), "__code__", None)
+
+
+def _waiting_for_events(frames: list[types.FrameType]) -> bool:
+    """Whether the loop thread sits in its selector waiting for events: then
+    nothing holds the loop, and whatever is scheduled runs next."""
+    if not frames or _RUN_ONCE_CODE is None:
+        return False
+    innermost = frames[0].f_code
+    if innermost.co_name not in ("select", "_poll"):
+        return False
+    filename = os.path.abspath(innermost.co_filename)
+    if filename != _SELECTOR_FILE and os.path.basename(filename) != "windows_events.py":
+        return False
+    # A user callback can call a selector too (even the loop's own).
+    # Its Handle._run is between the select and the loop dispatch.
+    for frame in frames[1:]:
+        if frame.f_code is _HANDLE_RUN_CODE:
+            return False
+        if frame.f_code is _RUN_ONCE_CODE:
+            return frame.f_locals.get("self") is _loop
+    return False
+
+
+def _running_handle(frames: list[types.FrameType]) -> Any:
+    """The loop callback running on the loop thread, if one is."""
+    if _HANDLE_RUN_CODE is None:
+        return None
+    for frame in frames:
+        if frame.f_code is _HANDLE_RUN_CODE:
+            try:
+                return frame.f_locals.get("self")
+            except Exception:  # noqa: BLE001 - an interpreter that cannot read it across threads
+                return None
+    return None
+
+
+def _runtime_callback(callback: Any) -> bool:
+    """Whether a loop callback is the runtime's or asyncio's own work (a
+    task's wake-up, a queued request, a host reply), not a cell's code."""
+    while isinstance(callback, functools.partial):
+        callback = callback.func
+    module = getattr(callback, "__module__", None) or ""
+    return (
+        isinstance(getattr(callback, "__self__", None), asyncio.Future)
+        or module == "asyncio"
+        or module.startswith("asyncio.")
+        or not _foreign_code(getattr(callback, "__code__", None))
+    )
+
+
+def _loop_occupant() -> dict[str, Any] | None:
+    """What the loop thread runs right now, read from the reader thread (a
+    snapshot): `None` while it waits for events, the loop then being free.
+
+    Otherwise `owner` is the request whose code it is, when known for sure:
+    a running cell's body or finishing work, a task by the cell whose code
+    created it, a callback by the cell whose context scheduled it. `live`
+    tells whether that request still runs, `number` is then its cell
+    number. `user` tells code a cell (or a task, callback or function of
+    one) runs from the runtime's own work. `numbers` are the cell frames on
+    the stack: where the running code was written, a hint only.
+    """
+    frames = _main_thread_frames()
+    numbers = _loop_cell_numbers(frames)
+    running = None
+    if _loop is not None:
+        try:
+            running = asyncio.current_task(_loop)
+        except Exception:  # noqa: BLE001 - an interpreter that cannot answer across threads
+            running = None
+    if running is None and not numbers and _waiting_for_events(frames):
+        return None
+    owner: str | None = None
+    user = bool(numbers)
+    if running is not None:
+        with _interrupt_lock:
+            owner = _task_owner_locked(running)
+        if owner is None:
+            coro = running.get_coro()
+            user = user or _foreign_code(getattr(coro, "cr_code", None) or getattr(coro, "gi_code", None))
+    else:
+        handle = _running_handle(frames)
+        if handle is not None:
+            callback = getattr(handle, "_callback", None)
+            if isinstance(callback, _CellCallback):
+                owner = _live_owner(callback.execution)
+                user = True
+            if owner is None:
+                user = user or not _runtime_callback(getattr(handle, "_callback", None))
+    with _interrupt_lock:
+        live = owner is not None and _owned_by_live_cell(owner)
+        number = next((n for n, rid in _cell_numbers.items() if rid == owner), None) if live else None
+    return {"owner": owner, "live": live, "number": number, "user": user or owner is not None, "numbers": numbers}
+
+
+def _loop_holder(occupant: Any = False) -> dict[str, Any] | None:
+    """Whose code holds the loop thread right now, as `cells` reports it:
+    `None` while the loop waits for events. `id` and `cell` name a running
+    cell when its task or callback holds the loop (`confirmed`); otherwise
+    `id` is `null` and `cell`, when present, only names the cell where the
+    running code was written."""
+    if occupant is False:
+        occupant = _loop_occupant()
+    if occupant is None:
+        return None
+    if occupant["live"]:
+        return {"id": occupant["owner"], "cell": occupant["number"], "confirmed": True}
+    numbers = occupant["numbers"]
+    return {"id": None, "cell": numbers[-1] if numbers else None, "confirmed": False}
+
+
+def _kernel_busy_message(occupant: dict[str, Any] | None) -> str:
+    """The refusal naming the running cell whose code holds the loop thread,
+    when the kernel knows it for sure."""
+    if occupant is not None and occupant["live"] and occupant["number"] is not None:
+        return _KERNEL_BUSY_SYNC_CELL.format(holder=occupant["number"])
+    return _KERNEL_BUSY_UNKNOWN_CELL
+
+
+def _next_cell_number_locked() -> int:
+    """Hand out the next cell number (caller holds `_interrupt_lock`)."""
+    global _cell_counter
+    _cell_counter += 1
+    return _cell_counter
+
+
+# The loop's progress, as the admission watch measures it: the highest probe
+# the loop thread has run (set there only), and the next probe's number.
+_loop_probe_seen = 0
+_loop_probes = itertools.count(1)
+
+
+def _note_loop_probe(probe: int) -> None:
+    global _loop_probe_seen
+    _loop_probe_seen = max(_loop_probe_seen, probe)
+
+
+def _send_loop_probe() -> int | None:
+    """Schedule a probe on the loop: once it ran, the loop made progress."""
+    probe = next(_loop_probes)
+    try:
+        assert _loop is not None
+        _loop.call_soon_threadsafe(_note_loop_probe, probe)
+    except Exception:  # noqa: BLE001 - a loop that is closing makes no progress
+        return None
+    return probe
+
+
+def _watch_admission(entry: _Exec) -> None:
+    """Watch one execute request until its handler starts it, on its own thread.
+
+    While blocking cell code holds the loop thread, nothing can start the
+    request: once that code has held it, with the loop making no progress,
+    for a bounded wait, the kernel refuses the request instead of queueing
+    it behind code that may never yield; an interrupt for it ends the wait
+    at once. Code of a cell counts wherever it runs: its body, a task it
+    started, a callback it scheduled (a C function included); the runtime's
+    own work does not. Either way the request is settled here, for good:
+    its handler, if the loop reaches it later, finds it settled and runs
+    nothing.
+    """
+    rid = entry.rid
+    held_since: float | None = None
+    probe: int | None = None
+    while not entry.started.wait(0.02):
+        with _interrupt_lock:
+            if entry.state != "waiting":
+                return
+            interrupted = rid in _pending_interrupts["ids"]
+        now = time.monotonic()
+        occupant = _loop_occupant()
+        if occupant is not None and occupant["user"]:
+            if held_since is None or probe is None or _loop_probe_seen >= probe:
+                # Held from now on, unless the loop runs the probe meanwhile.
+                held_since, probe = now, _send_loop_probe()
+        else:
+            held_since = probe = None
+        if not interrupted and (held_since is None or now - held_since < _SYNC_CELL_ADMISSION_WAIT_S):
+            continue
+        busy = None if interrupted else _kernel_busy_message(occupant)
+        with _interrupt_lock:
+            if entry.state != "waiting":
+                return
+            entry.state = "cancelled" if interrupted else "refused"
+            number = entry.number
+            if number is not None:
+                _cell_numbers.pop(number, None)
+            if _execs.get(rid) is entry:
+                del _execs[rid]
+            _finish_locked(rid)
+        if busy is None:
+            error = {"event": "error", "id": rid, "ename": "KeyboardInterrupt", "evalue": "", "traceback": ["KeyboardInterrupt\n"]}
+        else:
+            error = {"event": "error", "id": rid, "ename": "KernelBusy", "evalue": busy, "traceback": []}
+        done: dict[str, Any] = {"event": "done", "id": rid, "status": "error"}
+        if number is not None:
+            # The host already named this number: the cell it named ends here.
+            outputs.finish(number, "error", None, _error_text(error))
+            done["cell"] = number
+        _send(error)
+        _send(done)
+        return
+
+
+def _owned_by_live_cell(owner: str | None) -> bool:
+    """Whether `owner` (a request id) is a cell still running or finishing.
+    Read without the lock: the SIGINT handler may run while it is held."""
+    return owner is not None and (
+        owner in _running_cells or owner == _finishing_rid or owner in _cell_numbers.values()
+    )
+
+
+def _live_owner(execution: _CellExecution | None) -> str | None:
+    if execution is None or execution.finished.is_set():
+        return None
+    return execution.rid
+
+
+def _task_owner_locked(task: asyncio.Task[Any] | None) -> str | None:
+    """The request whose code `task` runs (caller holds `_interrupt_lock`)."""
+    if task is None:
+        return None
+    for rid, running in _running_cells.items():
+        if running is task:
+            return rid
+    return _wrapper_rids.get(task) or _live_owner(_task_owners.get(task))
+
+
+def _cancel_undelivered(task: asyncio.Task[Any]) -> bool:
+    """Follow the cancelled wait chain (including nested gather), without
+    a depth cutoff that could turn a long wait into a false delivery."""
+    stack: list[Any] = [task]
+    visited: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if id(item) in visited:
+            continue
+        visited.add(id(item))
+        if item.cancelled() or getattr(item, "_must_cancel", False):
+            return True
+        if item.done():
+            continue
+        waiter = getattr(item, "_fut_waiter", None)
+        if waiter is not None:
+            stack.append(waiter)
+        elif getattr(item, "_cancel_requested", False):
+            children = [child for child in getattr(item, "_children", ()) if not child.done()]
+            if not children:
+                return True  # gather still has to wake its waiter
+            stack.extend(children)
+    return False
+
+
+def _confirm_cancel(rid: str, request: int) -> None:
+    """Queued *after* cancel woke its waiter. Do not start the grace clock
+    inside the signal handler: another cell can hold this thread for ages."""
+    if _sigint_targets.get(rid) == request and rid in _running_cells:
+        _cancel_resumed[rid] = request
+
+
+def _task_factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+    """Propagate ownership down the task tree, without changing user context."""
+    execution = _current_execution()
+    task = _CellTask(coro, loop=loop, **kwargs)
+    if execution is not None:
+        _task_owners[task] = execution
+    return task
+
+
+class _CellCallback:
+    """A loop callback has no current Task. Remember who scheduled it, even
+    with an explicit context, and propagate that identity to its children."""
+
+    def __init__(self, execution: _CellExecution, callback: Callable[..., Any]) -> None:
+        self.execution = execution
+        self.callback = callback
+
+    def __call__(self, *args: Any) -> Any:
+        global _callback_execution
+        previous = _callback_execution
+        try:
+            _callback_execution = self.execution
+            return self.callback(*args)
+        finally:
+            _callback_execution = previous
+
+
+class _DoneCallbacks:
+    """The owner of a completion callback is the cell that registered it,
+    not the (possibly unrelated) cell that later resolves the future."""
+
+    def add_done_callback(self, callback: Any, *, context: Any = None) -> None:
+        execution = _current_execution()
+        if execution is not None and not _runtime_callback(callback):
+            callback = _CellCallback(execution, callback)
+        super().add_done_callback(callback, context=context)
+
+    def remove_done_callback(self, callback: Any) -> int:
+        # Preserve asyncio's removal by original callable, including repeated
+        # registrations and bound method objects that compare equal.
+        removed = super().remove_done_callback(callback)
+        for wrapped, _ in self._callbacks or ():
+            if isinstance(wrapped, _CellCallback) and wrapped.callback == callback:
+                removed += super().remove_done_callback(wrapped)
+        return removed
+
+
+class _CellTask(_DoneCallbacks, asyncio.Task):
+    pass
+
+
+class _CellFuture(_DoneCallbacks, asyncio.Future):
+    pass
+
+
+_worker = threading.local()
+
+
+def _in_worker(execution: _CellExecution, func: Callable[..., Any], *args: Any) -> Any:
+    # asyncio.to_thread copies the user-selected Context. Keep provenance
+    # outside it, just for this job; pool threads are reused across cells.
+    _worker.execution = execution
+    try:
+        return func(*args)
+    finally:
+        del _worker.execution
+
+
+def _track_callbacks(loop: asyncio.AbstractEventLoop) -> None:
+    # Install only on our private loop. call_later delegates to call_at.
+    # A Task wakeup is scheduled by the code that resolved its waiter, not
+    # necessarily its creator. Never replace that task's own attribution.
+    def track(callback: Any) -> Any:
+        execution = _current_execution()
+        if execution is None or isinstance(callback, _CellCallback):
+            return callback
+        if type(callback).__name__ == "TaskStepMethWrapper":
+            # Direct asyncio.Task(...) also schedules its first step here.
+            _task_owners.setdefault(callback.__self__, execution)
+            return callback
+        # Task wake-ups and internal runtime callbacks must stay intact;
+        # user scheduling of asyncio.create_task is itself a creation site.
+        base = callback.func if isinstance(callback, functools.partial) else callback
+        if _runtime_callback(base) and base not in (asyncio.create_task, asyncio.ensure_future, loop.create_task):
+            return callback
+        if inspect.iscoroutinefunction(callback) or not callable(callback):
+            return callback
+        return _CellCallback(execution, callback)
+
+    soon, threadsafe, at = loop.call_soon, loop.call_soon_threadsafe, loop.call_at
+
+    def call_soon(callback: Any, *args: Any, **kwargs: Any) -> Any:
+        return soon(track(callback), *args, **kwargs)
+
+    def call_soon_threadsafe(callback: Any, *args: Any, **kwargs: Any) -> Any:
+        return threadsafe(track(callback), *args, **kwargs)
+
+    def call_at(when: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        return at(when, track(callback), *args, **kwargs)
+
+    submit = loop.run_in_executor
+
+    def run_in_executor(executor: Any, func: Any, *args: Any) -> Any:
+        execution = _current_execution()
+        if executor is None and execution is not None:
+            return submit(executor, _in_worker, execution, func, *args)
+        return submit(executor, func, *args)
+
+    loop.create_future = lambda: _CellFuture(loop=loop)
+    loop.run_in_executor = run_in_executor
+    loop.call_soon = call_soon
+    loop.call_soon_threadsafe = call_soon_threadsafe
+    loop.call_at = call_at
 
 
 async def host_request(data: dict[str, Any]) -> dict[str, Any]:
@@ -314,7 +919,7 @@ class _TaggedBuffer(io.RawIOBase):
 class _TaggedWriter(io.TextIOBase):
     """sys.stdout/sys.stderr replacement tagging writes with the writer's cell id.
 
-    Python-level writes carry write-time provenance from the _current_cell
+    Python-level writes carry write-time provenance from the cell execution
     contextvar (asyncio tasks inherit the spawning cell's id; user threads see
     None) and ship straight to the protocol, bypassing the fd pipe. fileno()
     and .buffer expose the captured pipe so subprocesses, C-level writers, and
@@ -333,15 +938,18 @@ class _TaggedWriter(io.TextIOBase):
         if not isinstance(text, str):
             raise TypeError(f"write() argument must be str, not {type(text).__name__}")
         if text:
-            cell_id = _current_cell.get()
+            execution = _current_execution()
+            cell_id = execution.rid if execution is not None else None
+            number = execution.number if execution is not None else None
             with self._frame_lock:
                 for start in range(0, len(text), _STREAM_FRAME_TEXT_CAP):
+                    chunk = text[start : start + _STREAM_FRAME_TEXT_CAP]
+                    # Recorded inside the send, frame by frame: `_out[N]` reads
+                    # exactly what was shipped, even when an interrupt cuts the
+                    # write between two frames.
                     _send(
-                        {
-                            "event": self._stream,
-                            "id": cell_id,
-                            "text": text[start : start + _STREAM_FRAME_TEXT_CAP],
-                        }
+                        {"event": self._stream, "id": cell_id, "text": chunk},
+                        None if number is None else functools.partial(outputs.write, number, self._stream, chunk),
                     )
         return len(text)
 
@@ -374,34 +982,75 @@ def _consume_task_exception(task: asyncio.Task[Any]) -> None:
 
 
 def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
-    global _handoff_interrupted
-    task = _active["task"]
-    # No lock (the main thread may hold it): the rid equality revalidates the
-    # target so a SIGINT delayed past its request's finish cannot hit a later cell.
-    if task is None or task.done() or _active["rid"] != _sigint_target:
-        if _sigint_target is not None and _sigint_target == _active["rid"]:
-            # Handoff: the task is done but _run_guarded's finally has not run
-            # yet, so the main thread may be inside loop internals where raising
-            # would kill the serve loop. Record it; the finishing phase consumes it.
-            _handoff_interrupted = True
-            return
-        # Post-run repr/drain is synchronous main-thread work: raise into it.
-        # The equality revalidation drops a SIGINT delayed past the done send.
-        if _sigint_target is not None and _sigint_target == _finishing_rid:
-            raise KeyboardInterrupt
-        return
-    _active["interrupted"] = True
-    # Handler runs in the main (loop) thread: current_task is whose step the signal interrupted.
+    """Deliver the interrupts `_sigint_targets` names, on the main (loop) thread.
+
+    The handler runs in the context of the code the signal interrupted: a
+    cell's body, a task (owned by the cell whose code created it, whatever
+    context it was given) or a callback (owned by the cell whose context
+    scheduled it), or a cell's finishing repr. A target whose own code holds
+    the thread gets a KeyboardInterrupt raised into that code; any other
+    target gets a cancel that takes effect at its next step. Code of another
+    running cell never gets the exception: the cancel waits until that cell
+    yields, and the host asks `cells` who holds the loop meanwhile.
+
+    Each interrupt request is delivered once: a SIGINT sent later for
+    another cell never cancels again a cell already cleaning up after its
+    own interrupt.
+    """
     running = asyncio.current_task(_loop) if _loop is not None else None
-    if running is task:
-        # The active request's own step (sync bytecode or an EINTR-woken syscall): raise into it.
-        raise KeyboardInterrupt
-    # Loop idle in select() or another task mid-step: cancel the active task (same thread, safe).
-    task.cancel()
-    if running is not None and running is not _serve_task:
-        # A background task blocked in sync code occupies the only thread and would keep the
-        # cancel from ever running: raise into it to unwind its step; it dies with the KI.
-        running.add_done_callback(_consume_task_exception)
+    execution = _task_owners.get(running) if running is not None else _callback_execution
+    owner = _live_owner(execution)
+    raise_now = False
+    # No lock (the main thread may hold it): the lookup by target id drops a
+    # SIGINT delayed past its request's finish, so it cannot hit a later cell.
+    for target, request in tuple(_sigint_targets.items()):
+        if _sigint_delivered.get(target) == request:
+            continue
+        task = _running_cells.get(target)
+        if task is None or task.done():
+            if task is not None:
+                # Handoff: the task is done but _run_guarded's finally has not run
+                # yet, so the main thread may be inside loop internals where raising
+                # would kill the serve loop. Record it; the finishing phase consumes it.
+                _handoff_rids.add(target)
+                _sigint_delivered[target] = request
+            elif target == _finishing_rid and owner in (None, target):
+                # Post-run repr/drain is synchronous main-thread work: raise into it.
+                _interrupt_raised[target] = request
+                raise_now = True
+                _sigint_delivered[target] = request
+            continue
+        _sigint_delivered[target] = request
+        _interrupted.add(target)
+        if running is task:
+            # The target's own step (sync bytecode or an EINTR-woken syscall): raise into it.
+            _interrupt_raised[target] = request
+            raise_now = True
+            continue
+        # Loop idle in select() or another task mid-step: cancel the target (same thread, safe).
+        if task.cancel() and _loop is not None:
+            _loop.call_soon(_confirm_cancel, target, request)
+        if owner == target:
+            _interrupt_raised[target] = request
+        if running is None:
+            # A loop callback, or the loop itself: raise only into the target's own callback.
+            raise_now = raise_now or owner == target
+            continue
+        if running is _serve_task or running in _cell_tasks or running in _running_cells.values():
+            # The runtime's own tasks, and another cell's body: the cancel runs when it yields.
+            continue
+        if owner == target or (execution is not None and execution.finished.is_set()):
+            # A task blocked in sync code occupies the only thread and would keep the
+            # cancel from ever running: one the target started, or one no running cell
+            # owns (left behind by a finished cell). Raise into it to unwind its step;
+            # it dies with the KI. A task another running cell started is left alone.
+            running.add_done_callback(_consume_task_exception)
+            raise_now = True
+    for stale in tuple(_sigint_delivered):
+        if stale not in _sigint_targets:
+            # The request finished while this handler ran.
+            _sigint_delivered.pop(stale, None)
+    if raise_now:
         raise KeyboardInterrupt
 
 
@@ -409,22 +1058,21 @@ def _request_interrupt(target: str | None) -> None:
     """Deliver an interrupt now, or park it for the request it targets.
 
     Runs on the reader thread. Without a target id the interrupt applies to
-    the running request, else to the next queued one; with a target id it
-    applies to that request only. A request finishing its post-run repr/drain
+    the newest running request, else to the next queued one; with a target id
+    it applies to that request only. A request finishing its post-run repr/drain
     is still interrupted (never parked: parking would hit the NEXT request).
     Interrupts for finished or unknown requests are dropped.
     """
-    global _sigint_target
     with _interrupt_lock:
-        task = _active["task"]
-        rid = _active["rid"]
-        if rid is not None and (target is None or target == rid):
+        rid = next(reversed(_running_cells), None) if target is None else target
+        task = _running_cells.get(rid) if rid is not None else None
+        if task is not None:
             # Active, or in the done-task handoff before _run_guarded's finally:
             # either way the rid still owns the interrupt (parking here would
             # leak it onto the next request); the handler decides delivery.
-            _sigint_target = rid
+            _sigint_targets[rid] = next(_interrupt_requests)
         elif _finishing_rid is not None and (target is None or target == _finishing_rid):
-            _sigint_target = _finishing_rid
+            _sigint_targets[_finishing_rid] = next(_interrupt_requests)
         elif target is not None:
             if target in _inflight:
                 _pending_interrupts["ids"].add(target)
@@ -434,25 +1082,19 @@ def _request_interrupt(target: str | None) -> None:
             return
         else:
             return
-    # SIGINT must land on the main thread, where cells execute. Windows has no
-    # signal.pthread_kill: fall back to cancelling the active task on the loop
-    # (sync-blocked cells and the finishing repr/drain cannot be broken there;
-    # best-effort parity).
+    # SIGINT must land on the main thread, where cells execute. POSIX sends it
+    # via signal.pthread_kill; Windows lacks pthread_kill, so _thread.interrupt_main
+    # trips the same main-thread _sigint_handler (breaking pure-Python sync cells
+    # and the finishing repr/drain while preserving _sigint_targets revalidation
+    # and snapshot/restore SIGINT parking). It only sets the pending flag, so a
+    # blocking call such as time.sleep breaks only once it returns.
     if hasattr(signal, "pthread_kill"):
         signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        if _loop is not None:
-            # Wake the selector so a cancel scheduled by the handler runs promptly.
-            _loop.call_soon_threadsafe(lambda: None)
-        return
+    else:
+        _thread.interrupt_main()
     if _loop is not None:
-
-        def cancel_active() -> None:
-            current = _active["task"]
-            if current is task and current is not None and not current.done():
-                _active["interrupted"] = True
-                current.cancel()
-
-        _loop.call_soon_threadsafe(cancel_active)
+        # Wake the selector so a cancel scheduled by the handler runs promptly.
+        _loop.call_soon_threadsafe(lambda: None)
 
 
 def _consume_pending_interrupt(rid: str) -> bool:
@@ -463,27 +1105,34 @@ def _consume_pending_interrupt(rid: str) -> bool:
     return pending
 
 
-def _consume_handoff_interrupt() -> bool:
-    """Check-and-clear an interrupt that landed in the done-task handoff."""
-    global _handoff_interrupted
+def _consume_handoff_interrupt(rid: str | None = None) -> bool:
+    """Check-and-clear an interrupt that landed in the done-task handoff
+    (of `rid`, or of any request)."""
     with _interrupt_lock:
-        pending = _handoff_interrupted
-        _handoff_interrupted = False
+        if rid is None:
+            pending = bool(_handoff_rids)
+            _handoff_rids.clear()
+            return pending
+        pending = rid in _handoff_rids
+        _handoff_rids.discard(rid)
         return pending
 
 
 def _finish_locked(rid: str) -> None:
     """Drop a finished request; a parked untargeted interrupt survives while others are inflight."""
-    global _finishing_rid, _handoff_interrupted, _sigint_target
+    global _finishing_rid
     if _finishing_rid == rid:
-        # An unconsumed handoff interrupt dies with its request (state requests
-        # have no cancellable post-run work); it must never hit the next request.
         _finishing_rid = None
-        _handoff_interrupted = False
-    if _sigint_target == rid:
-        # The target dies with its request: a later request reusing this id must
-        # not match a stale target when a delayed/external SIGINT arrives.
-        _sigint_target = None
+    # An unconsumed handoff interrupt dies with its request (state requests
+    # have no cancellable post-run work); it must never hit the next request.
+    _handoff_rids.discard(rid)
+    _interrupted.discard(rid)
+    # The target dies with its request: a later request reusing this id must
+    # not match a stale target when a delayed/external SIGINT arrives.
+    _sigint_targets.pop(rid, None)
+    _sigint_delivered.pop(rid, None)
+    _interrupt_raised.pop(rid, None)
+    _cancel_resumed.pop(rid, None)
     _inflight.discard(rid)
     _pending_interrupts["ids"].discard(rid)
     if not _inflight:
@@ -522,12 +1171,23 @@ def _cap_text(text: str) -> str:
     return text
 
 
-def _cap_traceback_lines(lines: list[str]) -> list[str]:
+def _capped_tail(text: str) -> dict[str, Any] | None:
+    """The end of a text `_cap_text` cut, and the characters between the
+    kept head and that end: `None` when the cap kept the whole text."""
+    if len(text) <= _RESULT_TEXT_CAP:
+        return None
+    tail = text[max(_RESULT_TEXT_CAP, len(text) - _RESULT_TAIL_CHARS) :]
+    return {"text": tail, "omitted": len(text) - _RESULT_TEXT_CAP - len(tail)}
+
+
+def _cap_traceback_lines(
+    lines: list[str], number: int | None = None, lost: int = 0
+) -> list[str]:
     """Bound the aggregate, not just each entry: an exception chain can carry
     thousands of entries, and per-entry caps alone would still let one error
     event exceed the host's protocol line limit. Keep the newest entries — the
     outermost exception carries the actionable failure — and lead with a
-    truncation marker."""
+    truncation marker, naming `_out[number].error` when the cell has one."""
     total = sum(len(line) for line in lines)
     if total <= _RESULT_TEXT_CAP:
         return lines
@@ -542,20 +1202,30 @@ def _cap_traceback_lines(lines: list[str]) -> list[str]:
         kept.append(line)
         remaining -= len(line)
     kept.reverse()
+    where = ""
+    if number is not None:
+        where = (
+            f"; _out[{number}].error also dropped {lost:,} characters"
+            if lost else f"; read the whole traceback from _out[{number}].error"
+        )
     kept.insert(
         0,
         f"[... traceback truncated: kept the newest {len(kept)} of {len(lines)} entries "
-        f"to fit {_RESULT_TEXT_CAP} characters ...]\n",
+        f"to fit {_RESULT_TEXT_CAP} characters{where} ...]\n",
     )
     return kept
 
 
-def _error_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
-    # No cell frame (e.g. SyntaxError): exception-only keeps filename, source, and caret.
+def _error_event(cell_id: str, exc: BaseException, *, full: bool = False) -> dict[str, Any]:
+    """Format the failure once. TracebackException caches even a user-defined
+    __str__; the record and both wire fields must describe the same error.
+    Executions defer capping the traceback until after journal eviction.
+    """
     te = traceback.TracebackException.from_exception(exc)
     stack = _cell_stack(te.stack)
     if stack is None:
-        lines = traceback.format_exception_only(type(exc), exc)
+        # A compile failure still needs its filename, source and caret.
+        lines = list(te.format_exception_only())
     else:
         te.stack = stack
         lines = list(te.format())
@@ -563,8 +1233,8 @@ def _error_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
         "event": "error",
         "id": cell_id,
         "ename": type(exc).__name__,
-        "evalue": _cap_text(_safe_str(exc)),
-        "traceback": _cap_traceback_lines([_cap_text(line) for line in lines]),
+        "evalue": _cap_text(str(te)),
+        "traceback": lines if full else _cap_traceback_lines([_cap_text(line) for line in lines]),
     }
 
 
@@ -604,80 +1274,160 @@ async def _run_codes(codes: list[types.CodeType], ns: dict[str, Any]) -> Any:
     return value
 
 
-async def _run_guarded(task: asyncio.Task[Any], rid: str) -> tuple[str, Any, dict[str, Any] | None]:
+async def _run_guarded(
+    task: asyncio.Task[Any], rid: str, *, full: bool = False
+) -> tuple[str, Any, dict[str, Any] | None]:
     """Await a request task; returns (status, value, error event or None)."""
     with _interrupt_lock:
-        _active["interrupted"] = False
-        _active["rid"] = rid
-        _active["task"] = task
+        _interrupted.discard(rid)
+        _running_cells[rid] = task
         if _consume_pending_interrupt(rid):
             # Interrupt parked before activation: cancel before the first step.
-            _active["interrupted"] = True
+            _interrupted.add(rid)
             task.cancel()
     try:
         value = await task
         return "ok", value, None
     except asyncio.CancelledError as exc:
-        if _active["interrupted"]:
+        if rid in _interrupted:
             return "error", None, _interrupt_event(rid, exc)
-        return "error", None, _error_event(rid, exc)
+        return "error", None, _error_event(rid, exc, full=full)
     except BaseException as exc:  # noqa: BLE001 - every cell failure becomes an error event
-        return "error", None, _error_event(rid, exc)
+        return "error", None, _error_event(rid, exc, full=full)
     finally:
         with _interrupt_lock:
             global _finishing_rid
             # The rid stays inflight and interrupt-targetable through the
             # post-run repr/drain; the handler closes the window via _finish_request.
-            # Set before clearing _active: the lock-free handler must always see
+            # Set before clearing _running_cells: the lock-free handler must always see
             # the rid in one of the two slots, never a torn in-between state.
             _finishing_rid = rid
-            _active["task"] = None
-            _active["rid"] = None
+            _running_cells.pop(rid, None)
 
 
 async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
-    global _cell_counter
     cell_id = req["id"]
-    _cell_counter += 1
-    filename = f"<cell-{_cell_counter}>"
-    execution = _CellExecution()
-    cell_token = _current_cell.set(cell_id)
+    entry: _Exec | None = req.get("_exec")
+    with _interrupt_lock:
+        if entry is None:
+            # A caller that skipped the request reader (tests): no admission watch.
+            entry = _Exec(cell_id)
+        elif entry.state != "waiting":
+            # Refused or stopped while it waited: its error and done are out.
+            return
+        entry.state = "running"
+        if entry.number is None:
+            entry.number = _next_cell_number_locked()
+        number = entry.number
+        _cell_numbers[number] = cell_id
+        _execs[cell_id] = entry
+    entry.started.set()
+    filename = f"<cell-{number}>"
+    outputs.begin(number)
+    # `_out` is the kernel's record: a cell that deleted or rebound it gets it
+    # back, so the `_out[N]` a result names always reads.
+    ns["_out"] = outputs
+    execution = _CellExecution(cell_id, number)
     execution_token = _current_cell_execution.set(execution)
+    status = "error"
+    result_text: str | None = None
+    result_full: str | None = None
+    error: dict[str, Any] | None = None
+    journaled = False
     try:
-        codes, has_trailing = _compile_cell(req["code"], filename)
-        assert _loop is not None
-        task = _loop.create_task(_run_codes(codes, ns))
-        execution.owner = task
-        status, value, error = await _run_guarded(task, cell_id)
-        result_text: str | None = None
         try:
-            if _consume_handoff_interrupt() and status == "ok":
-                # SIGINT landed between the task's completion and the finishing
-                # phase: it targeted this request, so cancel its remaining work.
-                status, error = "error", _error_event(cell_id, KeyboardInterrupt())
-            if status == "ok" and has_trailing and value is not None:
-                try:
-                    ns["_"] = value
-                    result_text = repr(value)
-                except BaseException as exc:  # noqa: BLE001 - a broken __repr__ is a cell error
-                    status, error = "error", _error_event(cell_id, exc)
-            if result_text is not None:
-                result_text = _cap_text(result_text)
-            _drain_output()
-        finally:
-            # Close the interrupt window before the protocol sends so a
-            # handler-raised KeyboardInterrupt can never tear a frame mid-_send.
-            _finish_request(cell_id)
+            codes, has_trailing = _compile_cell(req["code"], filename)
+        except BaseException as exc:  # noqa: BLE001 - a cell that does not compile is that cell's error
+            with _interrupt_lock:
+                # It never reached _run_guarded: an interrupt parked for it is its own.
+                if cell_id in _inflight:
+                    _consume_pending_interrupt(cell_id)
+                _finish_locked(cell_id)
+            error = _error_event(cell_id, exc, full=True)
+        else:
+            assert _loop is not None
+            task = _loop.create_task(_run_codes(codes, ns))
+            execution.owner = task
+            status, value, error = await _run_guarded(task, cell_id, full=True)
+            try:
+                if _consume_handoff_interrupt(cell_id) and status == "ok":
+                    # SIGINT landed between the task's completion and the finishing
+                    # phase: it targeted this request, so cancel its remaining work.
+                    status, error = "error", _error_event(cell_id, KeyboardInterrupt(), full=True)
+                if status == "ok" and has_trailing and value is not None:
+                    try:
+                        ns["_"] = value
+                        result_full = repr(value)
+                    except BaseException as exc:  # noqa: BLE001 - a broken __repr__ is a cell error
+                        status, error = "error", _error_event(cell_id, exc, full=True)
+                if result_full is not None:
+                    result_text = _cap_text(result_full)
+                _drain_output()
+            except BaseException as exc:  # noqa: BLE001 - an interrupt of the finishing work is this cell's
+                status, error = "error", _error_event(cell_id, exc, full=True)
+                result_text = result_full = None
+            finally:
+                # Close the interrupt window before the protocol sends so a
+                # handler-raised KeyboardInterrupt can never tear a frame mid-_send.
+                _finish_request(cell_id)
+        # The record keeps the whole traceback, whatever the event's caps
+        # left out (older entries of a long chain, the middle of a long
+        # line); when the event cut its last line, the done carries that
+        # line's end, where the exception names itself.
+        failure_lines = error.get("traceback") if error else None
+        error_full = _error_text(error)
+        error_tail = _capped_tail(failure_lines[-1]) if failure_lines else None
+        # The record settles first: the next cell, started once the host has
+        # the done, reads this cell's final status.
+        dropped = outputs.finish(number, status, result_full, error_full)
+        journaled = True
+        done: dict[str, Any] = {"event": "done", "id": cell_id, "status": status, "cell": number}
+        result_tail = None if result_full is None else _capped_tail(result_full)
+        if execution.handle_tail:
+            done["handle_tail"] = True
+        if result_tail is not None:
+            done["result_tail"] = result_tail
+        if error_tail is not None:
+            done["error_tail"] = error_tail
+        if dropped is None:
+            # The record no longer keeps this cell (its total cap): no
+            # result may point to `_out[N]`.
+            done["unrecorded"] = True
+        elif dropped:
+            # What `_out[N]` could not keep, so a result never promises it.
+            done["dropped"] = dropped
         if result_text is not None:
             _send({"event": "result", "id": cell_id, "text": result_text})
         if error is not None:
+            if failure_lines:
+                error["traceback"] = _cap_traceback_lines(
+                    [_cap_text(line) for line in failure_lines],
+                    number if dropped is not None else None,
+                    (dropped or {}).get("error", 0),
+                )
             _send(error)
-        _send({"event": "done", "id": cell_id, "status": status})
+        _send(done)
     finally:
+        if not journaled:
+            outputs.finish(number, "error", None, _error_text(error))
         execution.owner = None
         execution.finished.set()
+        with _interrupt_lock:
+            _cell_numbers.pop(number, None)
+            if _execs.get(cell_id) is entry:
+                del _execs[cell_id]
         _current_cell_execution.reset(execution_token)
-        _current_cell.reset(cell_token)
+
+
+def _error_text(error: dict[str, Any] | None) -> str | None:
+    """An error event as the text `_out[N].error` keeps."""
+    if error is None:
+        return None
+    lines = error.get("traceback") or []
+    if lines:
+        return "".join(lines)
+    evalue = error.get("evalue") or ""
+    return f"{error.get('ename')}: {evalue}" if evalue else str(error.get("ename"))
 
 
 def _drain_output() -> None:
@@ -741,11 +1491,16 @@ def _read_snapshot_records(fh: Any, max_bytes: int, max_variable_bytes: int) -> 
         blob_len = int.from_bytes(raw_len, "little")
         if len(raw_len) < 8 or fh.tell() + blob_len > size:
             raise ValueError("truncated snapshot record")
-        if blob_len > max_variable_bytes:
-            raise ValueError("snapshot record exceeds the per-variable byte cap")
         total += blob_len
         if total > max_bytes:
             raise ValueError("snapshot payload exceeds the aggregate byte cap")
+        if name == _CELL_COUNTER_RECORD_NAME and (blob_len > max_variable_bytes or blob_len > _CELL_COUNTER_RECORD_MAX):
+            # The runtime's own counter, written past a cap by an older
+            # runtime: skip it unread. Only the numbering continuity goes.
+            fh.seek(blob_len, os.SEEK_CUR)
+            continue
+        if blob_len > max_variable_bytes:
+            raise ValueError("snapshot record exceeds the per-variable byte cap")
         blob = fh.read(blob_len)
         if len(blob) < blob_len:
             raise ValueError("truncated snapshot record")
@@ -861,6 +1616,17 @@ def _snapshot_state(
                     fh.write(blob)
                     total += 12 + len(encoded) + len(blob)
                     saved.append(name)
+                # Not a name: never listed as saved, never restored as one,
+                # and only in the room the saved names left under both caps
+                # (a reader holds every record to both, this one included).
+                encoded = _CELL_COUNTER_RECORD.encode()
+                blob = pickle.dumps(_cell_counter)
+                if len(blob) <= max_variable_bytes and total + 12 + len(encoded) + len(blob) <= max_bytes:
+                    fh.write(len(encoded).to_bytes(4, "little"))
+                    fh.write(encoded)
+                    fh.write(len(blob).to_bytes(8, "little"))
+                    fh.write(blob)
+                    total += 12 + len(encoded) + len(blob)
                 saved.sort()
                 pruned = sorted(name for name in oversized if name in ns) if prune_oversized else []
                 manifest = {
@@ -1068,13 +1834,75 @@ def _restore_state(
     saved_globals: list[dict[str, Any]] = []
     unhook = _hook_restore_unpickling(dill, ns, saved_globals)
     try:
+        if not getattr(unhook, "guards_files", False):
+            # Without the hook a saved file handle reopens with its saved mode:
+            # "w" would truncate the user's file. Refuse rather than risk it.
+            return {"error": f"dill {getattr(dill, '__version__', '?')} lacks the file-handle rebuilder a safe restore needs"}
         return _restore_loaded(ns, path, committed, max_bytes, max_variable_bytes, dill, saved_globals)
     finally:
         unhook()
 
 
+class _RestoredFileStub(io.IOBase):
+    """Closed placeholder for a file handle that a snapshot restore revived.
+
+    Keeps the saved name and mode for inspection; read, write and the other
+    I/O calls raise ValueError("I/O operation on closed file.") like any
+    closed file. It never touches the path it names.
+    """
+
+    def __init__(self, name: Any, mode: Any) -> None:
+        super().__init__()
+        self.name = name
+        self.mode = mode
+        self.close()
+
+    def read(self, size: int = -1) -> Any:
+        self._checkClosed()
+
+    def write(self, data: Any) -> Any:
+        self._checkClosed()
+
+    def __repr__(self) -> str:
+        return f"<closed file {self.name!r} mode={self.mode!r} (restored from snapshot)>"
+
+
+def _restored_filehandle(name: Any, mode: Any, *args: Any) -> Any:
+    """dill's file-handle rebuilder for a restore: it never opens anything.
+
+    dill saves a file object as _create_filehandle(name, mode, ...), and its
+    revival reopens name with the saved mode: "w"/"w+" truncate the user's
+    file (even for a handle that was closed when saved), "x" fails when the
+    file exists and creates it when it does not, and a pipe/socket-backed file
+    comes back as its raw fd NUMBER, which reopening and closing kills for
+    whatever owns that fd now (e.g. the event loop's self-pipe). Raw fd
+    records fail just that name; path records revive as a closed stub; the
+    standard streams revive as dill revives them, with no file opened.
+    """
+    if isinstance(name, int):
+        raise pickle.UnpicklingError(f"refusing to reopen raw file descriptor {name} from a snapshot")
+    standard = {"<stdin>": sys.__stdin__, "<stdout>": sys.__stdout__, "<stderr>": sys.__stderr__}
+    if isinstance(name, str) and name in standard:
+        return standard[name]
+    return _RestoredFileStub(name, mode)
+
+
+def _resume_cell_numbering(blob: Any) -> None:
+    """Number the next cells after the saved kernel's last one."""
+    global _cell_counter
+    try:
+        saved = pickle.loads(blob) if isinstance(blob, bytes) else blob
+    except Exception:  # noqa: BLE001 - a damaged counter only loses the continuity
+        return
+    if isinstance(saved, int) and not isinstance(saved, bool):
+        with _interrupt_lock:
+            _cell_counter = max(_cell_counter, saved)
+
+
 def _hook_restore_unpickling(dill: Any, ns: dict[str, Any], saved_globals: list[dict[str, Any]]) -> Callable[[], None]:
     """Patch dill's rebuilders for the restore's unpickling; returns the undo.
+
+    No file handle reopens (see `_restored_filehandle`).
 
     Every lock revives free: dill rebuilds an RLock nobody held as one that
     can never be acquired again (owner 0 still takes it), and a lock held at
@@ -1085,27 +1913,32 @@ def _hook_restore_unpickling(dill: Any, ns: dict[str, Any], saved_globals: list[
     it was saved with go to `saved_globals` for the backfill. Without these
     hooks (a dill that renamed them) the restore walk rebinds what it reaches."""
     impl = getattr(dill, "_dill", None)
+    originals: dict[str, Any] = {}
+    if callable(getattr(impl, "_create_filehandle", None)):
+        originals["_create_filehandle"] = impl._create_filehandle
+        impl._create_filehandle = _restored_filehandle
     names = ("_create_lock", "_create_rlock", "_create_function")
-    if not all(callable(getattr(impl, name, None)) for name in names):
-        return lambda: None
-    originals = {name: getattr(impl, name) for name in names}
-    create_function = originals["_create_function"]
+    if all(callable(getattr(impl, name, None)) for name in names):
+        originals.update({name: getattr(impl, name) for name in names})
+        create_function = originals["_create_function"]
 
-    def create_live_function(fcode: Any, fglobals: Any, *args: Any, **kwargs: Any) -> Any:
-        # dill fills the saved globals into this dict after the function exists.
-        if isinstance(fglobals, dict) and fglobals is not ns and fglobals.get("__name__") == "__main__":
-            saved_globals.append(fglobals)
-            fglobals = ns
-        return create_function(fcode, fglobals, *args, **kwargs)
+        def create_live_function(fcode: Any, fglobals: Any, *args: Any, **kwargs: Any) -> Any:
+            # dill fills the saved globals into this dict after the function exists.
+            if isinstance(fglobals, dict) and fglobals is not ns and fglobals.get("__name__") == "__main__":
+                saved_globals.append(fglobals)
+                fglobals = ns
+            return create_function(fcode, fglobals, *args, **kwargs)
 
-    impl._create_lock = lambda *_args: threading.Lock()
-    impl._create_rlock = lambda *_args: threading.RLock()
-    impl._create_function = create_live_function
+        impl._create_lock = lambda *_args: threading.Lock()
+        impl._create_rlock = lambda *_args: threading.RLock()
+        impl._create_function = create_live_function
 
     def undo() -> None:
         for name, original in originals.items():
             setattr(impl, name, original)
 
+    # Whether no saved file handle can reopen during this restore.
+    undo.guards_files = "_create_filehandle" in originals  # type: ignore[attr-defined]
     return undo
 
 
@@ -1145,6 +1978,9 @@ def _restore_loaded(
     failed: list[dict[str, str]] = []
     for name, blob in payload.items():
         if name in _RESTORE_SKIP:
+            continue
+        if name == _CELL_COUNTER_RECORD:
+            _resume_cell_numbering(blob)
             continue
         saved_globals.clear()
         try:
@@ -1210,6 +2046,10 @@ def _user_background_work() -> bool:
     costs the host one re-dump, a miss lets it replay a stale snapshot."""
     import functools
 
+    with _interrupt_lock:
+        # A cell still running can change the namespace at its next await.
+        if any(entry.state == "running" for entry in _execs.values()):
+            return True
     if _loop is not None:
         for task in asyncio.all_tasks(_loop):
             coro = task.get_coro()
@@ -1217,6 +2057,8 @@ def _user_background_work() -> bool:
                 return True
         for handle in [*getattr(_loop, "_ready", ()), *getattr(_loop, "_scheduled", ())]:
             callback = getattr(handle, "_callback", None)
+            if isinstance(callback, _CellCallback):
+                callback = callback.callback
             while isinstance(callback, functools.partial):
                 callback = callback.func
             # Task steps and asyncio's own wake-ups belong to the tasks checked above.
@@ -1274,6 +2116,11 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             if "error" not in result:
                 result["background"] = background or _user_background_work()
             return result
+        with _interrupt_lock:
+            running = any(entry.state == "running" for entry in _execs.values())
+        if running:
+            # A cell waiting at an await would resume on a namespace swapped under it.
+            return {"error": "a cell is running: a restore needs an idle kernel"}
         return _restore_state(
             ns,
             req["path"],
@@ -1287,6 +2134,7 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
     outcome: tuple[str, Any, dict[str, Any] | None] | None = None
     try:
         outcome = await _run_guarded(task, rid)
+        interrupted = rid in _interrupted
         _finish_request(rid)  # no post-run repr/drain: close the interrupt window now
     except KeyboardInterrupt:
         # A finishing-targeted SIGINT can raise anywhere between _run_guarded's
@@ -1295,6 +2143,7 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
         # complete (destructively so for a pruning snapshot). Consume the
         # interrupt and report the task's real outcome; escaping to the backstop
         # would misreport a committed snapshot as failed.
+        interrupted = rid in _interrupted
         _finish_request(rid)
         if outcome is None:
             # The KeyboardInterrupt pre-empted _run_guarded's return: recover
@@ -1302,14 +2151,14 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             try:
                 outcome = ("ok", task.result(), None)
             except asyncio.CancelledError as exc:
-                event = _interrupt_event(rid, exc) if _active["interrupted"] else _error_event(rid, exc)
+                event = _interrupt_event(rid, exc) if interrupted else _error_event(rid, exc)
                 outcome = ("error", None, event)
             except BaseException as exc:  # noqa: BLE001 - every request failure becomes an error event
                 outcome = ("error", None, _error_event(rid, exc))
     status, result, error = outcome
     if (
         committed
-        and _active["interrupted"]
+        and interrupted
         and error is not None
         and error.get("ename") == "KeyboardInterrupt"
     ):
@@ -1408,6 +2257,46 @@ async def _handle_request(
         _send({"event": "done", "id": rid, "status": "error"})
 
 
+async def _mcp_status_lane(req: dict[str, Any], ns: dict[str, Any]) -> None:
+    """One dedicated-lane `mcp_status` request.
+
+    The failure shape mirrors `_handle_request`'s backstop (one broken
+    request fails alone, never the lane, never the serve loop); a
+    shutdown cancellation is silent by design — the host is already
+    tearing the kernel down and owns the deadline.
+    """
+    try:
+        await _handle_mcp_status(req, ns)
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - one broken lane request fails alone
+        rid = req["id"]
+        try:
+            _send(_error_event(rid, exc))
+            _send({"event": "done", "id": rid, "status": "error"})
+        except BaseException:
+            pass
+
+
+def _spawn_mcp_status_lane(req: dict[str, Any], ns: dict[str, Any]) -> None:
+    """Hand one `mcp_status` request to the dedicated lane.
+
+    `mcp_status` opens and lists the configured generic servers (the eager
+    background settle and the connections view both ride it), and a slow or
+    unreachable server can hold it for the whole per-server timeout. Awaiting
+    it inline on the execution queue would park the user's first python cell
+    behind a server handshake that no cell asked for (finding: the eager
+    settle must never contend with the user's first-turn path; the join point
+    stays at first use through the registry's per-server locks). The lane task
+    runs on the same loop (the registry dispatch joins concurrent listings
+    and an early user call onto the same in-flight open), so ordering between
+    cells is untouched — only status work stops occupying the cell queue.
+    """
+    task = asyncio.get_running_loop().create_task(_mcp_status_lane(req, ns))
+    _mcp_status_tasks.add(task)
+    task.add_done_callback(_mcp_status_tasks.discard)
+
+
 async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> None:
     while True:
         req = await queue.get()
@@ -1418,10 +2307,36 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
         rtype = req.get("type")
         if rtype == "shutdown":
             rid = req.get("id")
+            # Captured before any await: a cell that settles during the waits
+            # below leaves `_cell_tasks` but still needs the second flush.
+            cells = set(_cell_tasks)
             if req.get("eof"):
                 # Host stdin closed without a shutdown request: the host
                 # process is gone, so this is the last chance to persist.
                 _flush_final_snapshot(ns)
+            # The dedicated MCP status lane goes first: a still-listing
+            # server is cancelled (bounded, silent) so the registry close
+            # below cannot race an in-flight open under the host's 5s
+            # shutdown deadline.
+            if _mcp_status_tasks:
+                for task in list(_mcp_status_tasks):
+                    task.cancel()
+                await asyncio.wait(set(_mcp_status_tasks), timeout=1.0)
+                _mcp_status_tasks.clear()
+            # A cell still running at shutdown gets a short grace (a cell
+            # whose host request just failed finishes with that error), then
+            # its handler reports the cancellation as its error and done.
+            if cells:
+                await asyncio.wait(cells, timeout=0.5)
+                if _cell_tasks:
+                    for task in list(_cell_tasks):
+                        task.cancel()
+                    await asyncio.wait(set(_cell_tasks), timeout=0.5)
+                if req.get("eof"):
+                    # The first flush ran before these cells settled; it stays
+                    # first because the owner watchdog may exit at any moment.
+                    # Persist the settled cells' last writes too.
+                    _flush_final_snapshot(ns)
             # MCP children must close before the loop dies; close() is internally bounded under the host's 5s deadline.
             mcp_mod = sys.modules.get("rlm.mcp")
             if mcp_mod is not None:
@@ -1435,13 +2350,21 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
                 _send({"event": "done", "id": rid, "status": "ok"})
             return
         if rtype == "execute":
-            await _handle_request(_handle_execute, req, ns)
+            # A task, not an inline await: a new cell may start while a
+            # backgrounded one waits at an await point. The host admits a
+            # second execute only beside a backgrounded cell.
+            task = asyncio.get_running_loop().create_task(_handle_request(_handle_execute, req, ns))
+            _cell_tasks.add(task)
+            _wrapper_rids[task] = req["id"]
+            task.add_done_callback(_cell_tasks.discard)
         elif rtype in ("snapshot", "restore"):
             await _handle_request(_handle_state, req, ns)
         elif rtype == "list_names":
             await _handle_request(_handle_list_names, req, ns)
         elif rtype == "mcp_status":
-            await _handle_request(_handle_mcp_status, req, ns)
+            # The dedicated lane (see `_spawn_mcp_status_lane`): status/open
+            # work never occupies the execution queue.
+            _spawn_mcp_status_lane(req, ns)
 
 
 def _handle_bash_activity(req: dict[str, Any]) -> None:
@@ -1484,6 +2407,93 @@ def _handle_variables(req: dict[str, Any]) -> None:
     _send({"event": "done", "id": rid, "status": "ok", **response})
 
 
+def _handle_cells(rid: str, reserve: list[str]) -> None:
+    """Out-of-band, on the reader thread: the cells' numbers by request id
+    (`cells`), the execute requests still waiting to start (`waiting`), whose
+    code holds the loop thread (`loop`, see `_loop_holder`; `null` while the
+    loop waits for events), and the interrupted cells whose cancel the loop
+    has not delivered yet (`cancel_pending`): the host tells a cell that
+    ignores its interrupt from one that waits for another cell to let go of
+    the loop; `probe` tells whether the loop made progress since an earlier
+    `cells` (it ran that request's probe). `dropped` gives, by request id,
+    what the record (`_out[N]`) of a numbered cell lost so far, and
+    `unrecorded` the numbered cells it no longer keeps: a partial result
+    never promises more than `_out` holds.
+
+    `reserve` names requests whose number the host is about to show: one
+    still waiting gets its number now, the one it runs under.
+    """
+    reserved: list[int] = []
+    with _interrupt_lock:
+        for request in reserve:
+            entry = _execs.get(request)
+            if entry is not None and entry.state == "waiting" and entry.number is None:
+                entry.number = _next_cell_number_locked()
+                _cell_numbers[entry.number] = request
+                reserved.append(entry.number)
+        cells = {request: number for number, request in _cell_numbers.items()}
+        waiting = sorted(request for request, entry in _execs.items() if entry.state == "waiting")
+        interrupted = [(request, task) for request, task in _running_cells.items() if request in _interrupted]
+    for number in reserved:
+        outputs.begin(number, "waiting")
+    pending: list[str] = []
+    delivered: list[str] = []
+    for request, task in interrupted:
+        try:
+            # A synchronous finally may be blocking the very step woken by
+            # cancel: the callback queued behind it cannot acknowledge yet.
+            running = asyncio.current_task(_loop) if _loop is not None else None
+            stepping = (
+                running is not None
+                and (running is task or _live_owner(_task_owners.get(running)) == request)
+                and running.cancelling() > 0
+            )
+            token = _sigint_targets[request]
+            # A raise in this cell (including its child or callback) is
+            # positive delivery in its own right. Only the asynchronous
+            # path needs confirmation through the cancelled waiter chain.
+            taken = _interrupt_raised.get(request) == token or (
+                (stepping or _cancel_resumed.get(request) == token) and not _cancel_undelivered(task)
+            )
+        except Exception:  # noqa: BLE001 - a race or unknown waiter is not proof
+            taken = False
+        (delivered if taken else pending).append(request)
+    finishing = _finishing_rid
+    if finishing is not None and finishing in _interrupt_raised:
+        delivered.append(finishing)
+    dropped: dict[str, dict[str, int]] = {}
+    unrecorded: list[str] = []
+    for request, number in cells.items():
+        losses = outputs.losses(number)
+        if losses is None:
+            unrecorded.append(request)
+        elif losses:
+            dropped[request] = losses
+    # Read before the probe goes: sending it wakes the loop.
+    holder = _loop_holder()
+    # The loop made progress since an earlier `cells` once it ran that
+    # request's probe: `seen` is the last probe it ran, `sent` this one's.
+    seen = _loop_probe_seen
+    sent = _send_loop_probe()
+    reply: dict[str, Any] = {
+        "event": "done",
+        "id": rid,
+        "status": "ok",
+        "cells": cells,
+        "waiting": waiting,
+        "loop": holder,
+        "cancel_pending": pending,
+        "interrupt_delivered": delivered,
+        "records": outputs.records(),
+        "probe": {"sent": sent, "seen": seen},
+    }
+    if dropped:
+        reply["dropped"] = dropped
+    if unrecorded:
+        reply["unrecorded"] = sorted(unrecorded)
+    _send(reply)
+
+
 def _cap_bash_activity_frame(frame: dict[str, Any]) -> None:
     """Keep the serialized response under the 16 KiB wire cap.
 
@@ -1492,27 +2502,15 @@ def _cap_bash_activity_frame(frame: dict[str, Any]) -> None:
     from the oldest end: a tail keeps its newest lines, a list keeps its
     newest rows.
     """
+    from .bash import _cap_activity_rows, _cap_tail_text
+
     tail = frame.get("tail")
     if isinstance(tail, str):
-        while len(json.dumps(frame)) > 16_384:
-            excess = len(json.dumps(frame)) - 16_384
-            keep = max(0, len(tail) - excess // 6 - 1)
-            if keep >= len(tail):
-                # The frame cannot fit no matter how the payload shrinks
-                # (oversized request metadata): emit the smallest frame
-                # instead of looping forever on the reader thread.
-                frame["tail"] = ""
-                break
-            tail = tail[-keep:] if keep else ""
-            frame["tail"] = tail
+        frame["tail"] = _cap_tail_text(frame, tail)
         return
     rows = frame.get("activities")
-    while len(json.dumps(frame)) > 16_384 and isinstance(rows, list) and len(rows) > 1:
-        victim = next(
-            (index for index, row in enumerate(rows) if row.get("status") != "running"),
-            0,
-        )
-        rows.pop(victim)
+    if isinstance(rows, list):
+        _cap_activity_rows(frame, rows)
 
 
 
@@ -1527,6 +2525,7 @@ _REQUIRED_FIELDS = {
     "bash_activity": ("id", "action"),
     "variables": ("id",),
     "variable_preview": ("id", "name"),
+    "cells": ("id",),
     "shutdown": (),
 }
 
@@ -1580,6 +2579,18 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
         # by the runtime, not by an arbitrary PID supplied by the client.
         _handle_bash_activity(req)
         return
+    if rtype == "cells":
+        reserve = req.get("reserve", [])
+        if (
+            len(req["id"]) > 256
+            or not isinstance(reserve, list)
+            or len(reserve) > 64
+            or not all(isinstance(rid, str) and len(rid) <= 256 for rid in reserve)
+        ):
+            _protocol_error("cells request ids must stay under 256 characters, reserve at most 64 of them")
+            return
+        _handle_cells(req["id"], reserve)
+        return
     if rtype in ("variables", "variable_preview"):
         if len(req["id"]) > 256 or len(req.get("name") or "") > 256:
             _protocol_error("variable request ids and names must stay under 256 characters")
@@ -1593,10 +2604,16 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
             duplicate = req["id"] in _inflight
             if not duplicate:
                 _inflight.add(req["id"])
+                if rtype == "execute":
+                    # The request carries its own entry: a later request that
+                    # reuses the id can never pick up this one's state.
+                    req["_exec"] = _execs[req["id"]] = _Exec(req["id"])
         # The protocol write can block on backpressure: never send under the lock.
         if duplicate:
             _protocol_error(f"duplicate in-flight request id: {req['id']!r}")
             return
+    if rtype == "execute":
+        threading.Thread(target=_watch_admission, args=(req["_exec"],), daemon=True).start()
     if rtype == "shutdown":
         # No host reply follows a shutdown; a cell awaiting host_request
         # must fail now or it would block _serve from ever consuming this.
@@ -1671,12 +2688,45 @@ def _wait_owner_windows(owner: int) -> None:
         k32.CloseHandle(handle)
 
 
+def _wait_owner_posix(owner: int, initial_ppid: int) -> None:
+    # Blocks until the owner exits: the OS exit notification (kqueue NOTE_EXIT
+    # on macOS/BSD, a pidfd on Linux) wakes this thread once, with no polling.
+    # Registration binds whichever process holds the pid right now, so the
+    # liveness check after it catches a parent owner that died (and whose pid
+    # may be reused) before the watch existed.
+    try:
+        if hasattr(select, "kqueue"):
+            kq = select.kqueue()
+            # max_events=0 makes a registration error raise (ESRCH for a gone
+            # owner) instead of arriving as an EV_ERROR event.
+            kq.control(
+                [select.kevent(owner, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)],
+                0,
+                0,
+            )
+            wait_for_exit = functools.partial(kq.control, None, 1)
+        else:
+            poller = select.poll()
+            poller.register(os.pidfd_open(owner), select.POLLIN)
+            wait_for_exit = poller.poll
+    except ProcessLookupError:
+        return  # already gone
+    except (AttributeError, OSError):
+        # Slow fallback, only where exit notification is unavailable: Linux
+        # before 5.3, a seccomp filter denying pidfd_open, a CPython built
+        # without os.pidfd_open.
+        while _owner_alive_posix(owner, initial_ppid):
+            time.sleep(30.0)
+        return
+    if _owner_alive_posix(owner, initial_ppid):
+        wait_for_exit()
+
+
 def _owner_watchdog(owner: int, initial_ppid: int) -> None:
     if os.name == "nt":
         _wait_owner_windows(owner)
     else:
-        while _owner_alive_posix(owner, initial_ppid):
-            time.sleep(1.0)
+        _wait_owner_posix(owner, initial_ppid)
     # Event-loop-independent by design: a synchronous cell monopolizes the
     # loop, so the queued EOF shutdown can never run; hard-exit from here.
     try:
@@ -1698,9 +2748,11 @@ _pump_err: _Pump
 
 def _setup_fds() -> int:
     """Reserve stdout for the protocol; route fds 1/2 through captured pipes."""
-    global _protocol_fd, _pump_out, _pump_err
+    global _protocol_fd, _pump_out, _pump_err, _host_stderr_fd
     _protocol_fd = os.dup(1)
     os.set_inheritable(_protocol_fd, False)
+    _host_stderr_fd = os.dup(2)
+    os.set_inheritable(_host_stderr_fd, False)
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
     os.dup2(out_w, 1)
@@ -1720,7 +2772,7 @@ def _setup_fds() -> int:
 
 
 def main() -> None:
-    global _loop, _serve_task, _user_ns
+    global _loop, _serve_task, _user_ns, _cell_counter
     stdin_fd = _setup_fds()
     _start_owner_watchdog()
 
@@ -1732,10 +2784,26 @@ def main() -> None:
     user_module.__dict__["__builtins__"] = __builtins__
     sys.modules["__main__"] = user_module
     _user_ns = user_module.__dict__
+    # What each cell printed, read back as `_out[N]` (never snapshotted: `_`).
+    _user_ns["_out"] = outputs
+    # The host's earlier kernels of this session numbered cells up to here.
+    base = os.environ.get("UNHARNESSED_CELL_BASE", "")
+    if base.isdigit():
+        _cell_counter = int(base)
 
     _loop = asyncio.new_event_loop()
     asyncio.set_event_loop(_loop)
+    # Every task remembers the cell that started it (`_task_owners`).
+    _loop.set_task_factory(_task_factory)
+    _track_callbacks(_loop)
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    # The kernel owns its signal mask. A host that blocks SIGINT on the
+    # spawning thread (tokio-style signal handling) leaks that mask through
+    # fork+exec — an inherited-blocked SIGINT silences the whole interrupt
+    # machinery: a user interrupt raises a signal that never delivers, and a
+    # stuck cell wedges the session. Unblock before arming the handler.
+    if hasattr(signal, "pthread_sigmask"):
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
     signal.signal(signal.SIGINT, _sigint_handler)
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 
@@ -1750,6 +2818,69 @@ def main() -> None:
         except KeyboardInterrupt:
             continue
     _loop.close()
+
+
+class _OneRequestView:
+    """`_active` as it read before cells ran side by side: one slot naming the
+    newest running request as "task", "rid" and "interrupted"."""
+
+    def __getitem__(self, key: str) -> Any:
+        rid = next(reversed(_running_cells), None)
+        if key == "rid":
+            return rid
+        if key == "task":
+            return None if rid is None else _running_cells.get(rid)
+        if key == "interrupted":
+            return rid is not None and rid in _interrupted
+        raise KeyError(key)
+
+    def update(self, values: dict[str, Any]) -> None:
+        """Make the slot's request the only running one (no rid: none runs)."""
+        rid = values.get("rid")
+        _running_cells.clear()
+        _interrupted.clear()
+        if rid is not None:
+            _running_cells[rid] = values.get("task")
+            if values.get("interrupted"):
+                _interrupted.add(rid)
+
+
+class _ReplModule(types.ModuleType):
+    """The module, with the one-request views of its interrupt bookkeeping
+    (`_active`, `_sigint_target`, `_handoff_interrupted`) for callers written
+    before cells ran side by side. The runtime itself keeps the per-request
+    state these views read and write."""
+
+    @property
+    def _active(self) -> _OneRequestView:
+        return _OneRequestView()
+
+    @property
+    def _sigint_target(self) -> str | None:
+        return next(iter(_sigint_targets), None)
+
+    @_sigint_target.setter
+    def _sigint_target(self, rid: str | None) -> None:
+        _sigint_targets.clear()
+        _sigint_delivered.clear()
+        _interrupt_raised.clear()
+        _cancel_resumed.clear()
+        if rid is not None:
+            _sigint_targets[rid] = next(_interrupt_requests)
+
+    @property
+    def _handoff_interrupted(self) -> bool:
+        return bool(_handoff_rids)
+
+    @_handoff_interrupted.setter
+    def _handoff_interrupted(self, value: bool) -> None:
+        _handoff_rids.clear()
+        rid = next(reversed(_running_cells), None) or _finishing_rid
+        if value and rid is not None:
+            _handoff_rids.add(rid)
+
+
+sys.modules[__name__].__class__ = _ReplModule
 
 
 if __name__ == "__main__":

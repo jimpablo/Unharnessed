@@ -97,9 +97,13 @@ impl Inner {
         // still the in-flight execution; detached spawns fire after the
         // scheduling cell goes idle, so fall back to that last cell's source.
         let cell_source_code = {
+            // The request carries no cell id: the cell the caller waits for,
+            // else the newest one in the background, else the last cell run.
             let g = lock(&self.guarded);
-            g.active_execution
-                .as_ref()
+            g.active_executions
+                .iter()
+                .find(|e| !e.detached.load(std::sync::atomic::Ordering::SeqCst))
+                .or_else(|| g.active_executions.last())
                 .map(|e| cap_cell_source(&e.code))
                 .or_else(|| g.last_cell_code.as_deref().map(cap_cell_source))
         };

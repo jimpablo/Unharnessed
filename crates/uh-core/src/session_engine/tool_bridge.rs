@@ -115,10 +115,11 @@ impl AgentTool for ToolDefinitionBridge {
                 f(&tool_call_id, params, Some(abort), tool_on_update).await?;
             let details = result.details.clone().unwrap_or(serde_json::Value::Null);
             let is_error = result.is_error;
+            let terminate = result.terminate.then_some(true);
             Ok(AgentToolResult {
                 content: convert_content(result),
                 details,
-                terminate: None,
+                terminate,
                 is_error,
             })
         })

@@ -1,13 +1,16 @@
 //! Execution bookkeeping: request writes, interrupts, abort forcing, and
 //! active-execution resolution.
 
+use std::sync::atomic::Ordering;
+
+use super::requests::{background_output_text, join_runtime_cut};
 use super::{
-    anyhow, json, lock, AbortSignal, ActiveExecution, Arc, AsyncWriteExt, Duration, ExecuteResult,
-    ExecuteStatus, Inner, Instant, InternalExecuteResult, KernelState, Value,
-    KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
-    KERNEL_BUSY_REUSE_WAIT_MS, MAX_BACKGROUND_OUTPUT_CHARS,
+    anyhow, cut_text, json, lock, AbortSignal, ActiveExecution, Admission, Arc, AsyncWriteExt,
+    Duration, ExecuteResult, ExecuteStatus, Inner, Instant, InternalExecuteResult, KernelState,
+    RecordLosses, TextTail, Value, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
+    KERNEL_BUSY_BACKGROUND_CELL_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
+    KERNEL_BUSY_REUSE_WAIT_MS,
 };
-use std::fmt::Write as _;
 
 impl Inner {
     /// Write one JSON-lines request frame; completes when the OS accepted the bytes.
@@ -39,52 +42,68 @@ impl Inner {
     }
 
     pub(crate) fn force_abort(&self, execution: &Arc<ActiveExecution>) {
-        {
-            let g = lock(&self.guarded);
-            let is_active = matches!(g.active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, execution));
-            if !is_active {
-                return;
-            }
+        if !self.execution_is_live(execution) {
+            return;
         }
         lock(&execution.buffers).status = ExecuteStatus::Aborted;
         self.resolve_execution(execution, false);
     }
 
-    /// Wait until no execution is active, interrupting a busy cell, bounded by
-    /// the busy-reuse window.
+    /// Wait until the running requests `admission` must wait out are gone,
+    /// interrupting a busy cell the caller still waits for, bounded by the
+    /// busy-reuse window. A cell in the background is never interrupted
+    /// here: a user cell runs beside it, and an internal op fails at once
+    /// (unless the dispose flush, which stopped it, waits it out).
     pub(crate) async fn wait_for_active_execution_to_clear_for_reuse(
         self: &Arc<Self>,
+        admission: Admission,
         signal: Option<&AbortSignal>,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
+        let blocking = |g: &super::Guarded| -> Option<Option<String>> {
+            // Some(Some(id)): an attached request to interrupt; Some(None): a
+            // request in the background to wait out; None: clear.
+            if let Some(attached) = g
+                .active_executions
+                .iter()
+                .find(|execution| !execution.detached.load(Ordering::SeqCst))
+            {
+                return Some(Some(attached.request_id.clone()));
+            }
+            (admission == Admission::Exclusive && !g.active_executions.is_empty()).then_some(None)
+        };
         loop {
             let notified = self.busy_notify.notified();
-            {
+            let target = {
                 let g = lock(&self.guarded);
-                if g.active_execution.is_none() {
-                    return Ok(());
-                }
                 if g.state == KernelState::Shutdown {
                     return Err(anyhow!("Kernel has been shut down"));
                 }
-            }
+                match blocking(&g) {
+                    None => return Ok(()),
+                    Some(target) => target,
+                }
+            };
             let elapsed = started.elapsed();
-            if elapsed >= Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS) {
+            let window_ms = if target.is_some() {
+                KERNEL_BUSY_REUSE_WAIT_MS
+            } else {
+                // Only the dispose flush waits behind a cell in the background:
+                // bounded like a snapshot.
+                super::SNAPSHOT_EXECUTION_TIMEOUT_MS
+            };
+            if elapsed >= Duration::from_millis(window_ms) {
                 break;
             }
-            let wait_ms = (KERNEL_BUSY_REUSE_WAIT_MS - elapsed.as_millis() as u64)
-                .min(KERNEL_BUSY_INTERRUPT_INTERVAL_MS);
+            let wait_ms =
+                (window_ms - elapsed.as_millis() as u64).min(KERNEL_BUSY_INTERRUPT_INTERVAL_MS);
             let wait = tokio::time::sleep(Duration::from_millis(wait_ms.max(1)));
-            let active_id = lock(&self.guarded)
-                .active_execution
-                .as_ref()
-                .map(|a| a.request_id.clone());
-            let interrupt = {
+            let interrupt = target.map(|active_id| {
                 let inner = Arc::clone(self);
                 tokio::spawn(async move {
-                    let _ = inner.interrupt(active_id.as_deref()).await;
+                    let _ = inner.interrupt(Some(&active_id)).await;
                 })
-            };
+            });
             tokio::select! {
                 () = notified => {}
                 () = wait => {}
@@ -94,59 +113,81 @@ impl Inner {
                         None => std::future::pending().await,
                     }
                 } => {
-                    interrupt.abort();
+                    if let Some(interrupt) = interrupt {
+                        interrupt.abort();
+                    }
                     return Ok(());
                 }
             }
         }
-        if lock(&self.guarded).active_execution.is_some() {
-            return Err(anyhow!("{KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE}"));
+        let g = lock(&self.guarded);
+        match blocking(&g) {
+            None => Ok(()),
+            Some(Some(_)) => Err(anyhow!("{KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE}")),
+            Some(None) => Err(anyhow!("{KERNEL_BUSY_BACKGROUND_CELL_MESSAGE}")),
         }
-        Ok(())
     }
 
     fn notify_active_execution_idle(&self) {
         self.busy_notify.notify_waiters();
     }
 
+    /// Fail every running request (teardown, repair): no done can arrive.
     pub(crate) fn reject_active_execution(&self, message: &str) {
-        let execution = {
-            let mut g = lock(&self.guarded);
-            g.active_execution.take()
-        };
-        if let Some(execution) = execution {
+        let executions = std::mem::take(&mut lock(&self.guarded).active_executions);
+        if executions.is_empty() {
+            return;
+        }
+        for execution in executions {
+            lock(&execution.buffers).settled = true;
             if let Some(tx) = lock(&execution.result_tx).take() {
                 let _ = tx.send(Err(anyhow!("{message}")));
             }
-            self.notify_active_execution_idle();
+            execution.notify_terminated();
         }
+        self.notify_active_execution_idle();
     }
 
     pub(crate) fn finish_active_execution(&self, execution: &Arc<ActiveExecution>) {
-        let is_active = {
-            let g = lock(&self.guarded);
-            matches!(g.active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, execution))
-        };
-        if !is_active {
+        // A force-aborted execution already settled but stays listed until
+        // its done arrives: the done clears it.
+        let listed = lock(&self.guarded)
+            .active_executions
+            .iter()
+            .any(|active| Arc::ptr_eq(active, execution));
+        if !listed {
             return;
         }
         self.resolve_execution(execution, true);
     }
 
-    fn resolve_execution(&self, execution: &Arc<ActiveExecution>, clear_active: bool) {
+    pub(crate) fn resolve_execution(&self, execution: &Arc<ActiveExecution>, clear_active: bool) {
+        let buffers = lock(&execution.buffers);
+        self.settle_locked(execution, buffers, clear_active);
+    }
+
+    /// Settle the execution whose buffers the caller locked (a no-op when it
+    /// already settled), then wake its watchers. Holding the lock from the
+    /// caller's check through the settle makes a done and a retirement
+    /// arbitrate: exactly one of them settles the cell.
+    pub(crate) fn settle_locked(
+        &self,
+        execution: &Arc<ActiveExecution>,
+        mut buffers: std::sync::MutexGuard<'_, super::ExecBuffers>,
+        clear_active: bool,
+    ) {
         let did_clear_active = if clear_active {
             let mut g = lock(&self.guarded);
-            matches!(g.active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, execution))
-                .then(|| {
-                    g.active_execution = None;
-                    true
-                })
-                .unwrap_or(false)
+            let before = g.active_executions.len();
+            g.active_executions
+                .retain(|active| !Arc::ptr_eq(active, execution));
+            before != g.active_executions.len()
         } else {
             false
         };
-        let mut buffers = lock(&execution.buffers);
-        if !buffers.settled {
+        if buffers.settled {
+            drop(buffers);
+        } else {
             buffers.settled = true;
             {
                 let mut g = lock(&self.guarded);
@@ -167,39 +208,25 @@ impl Inner {
                     g.freshness_epoch += 1;
                 }
             }
-            let mut stdout = std::mem::take(&mut buffers.stdout);
-            buffers.stdout_chars = 0;
-            let mut stderr = std::mem::take(&mut buffers.stderr);
-            buffers.stderr_chars = 0;
-            let mut result = buffers.result.take();
-            let mut status = buffers.status;
-            if buffers.stdout_truncated {
-                let _ = write!(
-                    stdout,
-                    "\n[... output truncated at {} chars ...]",
-                    execution.max_chars
-                );
-            }
-            if buffers.stderr_truncated {
-                let _ = write!(
-                    stderr,
-                    "\n[... output truncated at {} chars ...]",
-                    execution.max_chars
-                );
-            }
-            if let Some(text) = &result {
-                // Counted in Unicode scalars like the streams: a byte index
-                // could split a multi-byte char and panic the reader.
-                if let Some((end, _)) = text.char_indices().nth(execution.max_chars) {
-                    let mut clipped = text[..end].to_string();
-                    let _ = write!(
-                        clipped,
-                        "\n[... output truncated at {} chars ...]",
-                        execution.max_chars
-                    );
-                    result = Some(clipped);
+            let max_chars = execution.max_chars;
+            let done_fields = buffers.done_fields.take();
+            let field = |key: &str| done_fields.as_ref().and_then(|fields| fields.get(key));
+            let (stdout, stdout_cut) = std::mem::take(&mut buffers.stdout).snapshot(max_chars);
+            let (stderr, stderr_cut) = std::mem::take(&mut buffers.stderr).snapshot(max_chars);
+            let (result, result_cut) = match buffers.result.take() {
+                // Cut like the streams, in Unicode scalars: a byte index could
+                // split a multi-byte char. A result the runtime cut in transit
+                // gets its end back from the done event.
+                Some(text) => {
+                    let (text, cut) = match text_tail(field("result_tail")) {
+                        Some(tail) => join_runtime_cut(&text, tail.omitted, &tail.text, max_chars),
+                        None => cut_text(&text, max_chars),
+                    };
+                    (Some(text), cut)
                 }
-            }
+                None => (None, None),
+            };
+            let mut status = buffers.status;
             if execution
                 .opts
                 .signal
@@ -209,24 +236,41 @@ impl Inner {
                 status = ExecuteStatus::Aborted;
             }
 
-            let mut background_output = std::mem::take(&mut buffers.background_output);
+            let head = std::mem::take(&mut buffers.background_output);
             buffers.background_output_chars = 0;
-            if buffers.background_output_truncated {
-                let _ = write!(background_output,
-                    "\n[... background output truncated at {MAX_BACKGROUND_OUTPUT_CHARS} chars ...]",
-                );
-            }
-            let done_fields = buffers.done_fields.take();
+            buffers.background_output_truncated = false;
+            let tail = std::mem::take(&mut buffers.background_tail);
+            let (background_output, background_output_cut) = background_output_text(head, &tail);
+            let cell = field("cell")
+                .and_then(Value::as_u64)
+                .or(*lock(&execution.cell));
+            let mut record_losses = RecordLosses::from_parts(field("dropped"));
+            record_losses.evicted = done_fields.is_none()
+                || field("unrecorded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let result = ExecuteResult {
                 stdout,
                 stderr,
+                stdout_cut,
+                stderr_cut,
                 result,
+                result_cut,
+                cell,
+                detached: None,
                 diffs: (!buffers.diffs.is_empty()).then(|| std::mem::take(&mut buffers.diffs)),
                 attachments: (!buffers.attachments.is_empty())
                     .then(|| std::mem::take(&mut buffers.attachments)),
+                background_output_cut: background_output_cut
+                    .filter(|_| !background_output.is_empty()),
                 background_output: (!background_output.is_empty()).then_some(background_output),
                 status,
                 error: buffers.error.take(),
+                error_tail: text_tail(field("error_tail")),
+                record_losses,
+                handle_tail: field("handle_tail")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_default(),
                 duration_ms: execution.started.elapsed().as_millis() as u64,
             };
             drop(buffers);
@@ -237,8 +281,18 @@ impl Inner {
                 }));
             }
         }
+        execution.notify_terminated();
         if did_clear_active {
             self.notify_active_execution_idle();
         }
     }
+}
+
+/// A `{text, omitted}` done field: the end of a text the runtime cut.
+fn text_tail(value: Option<&Value>) -> Option<TextTail> {
+    let value = value?;
+    Some(TextTail {
+        text: value.get("text")?.as_str()?.to_string(),
+        omitted: value.get("omitted").and_then(Value::as_u64).unwrap_or(0) as usize,
+    })
 }

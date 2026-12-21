@@ -28,6 +28,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "allowedModels",
     "sessionDir",
     "requestTiming",
+    "pythonCellTimeoutMs",
 ];
 
 /// Extract each known field independently; ignore fields whose JSON type does

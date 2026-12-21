@@ -624,6 +624,14 @@ impl SettingsManager {
         self.merged.request_timing.unwrap_or(false)
     }
 
+    /// `pythonCellTimeoutMs`: how long an `ipython` call waits for its cell
+    /// before the cell continues in the background (`0`: never; unset:
+    /// `None`, the tool's default).
+    #[must_use]
+    pub fn get_python_cell_timeout_ms(&self) -> Option<u64> {
+        self.merged.python_cell_timeout_ms
+    }
+
     #[must_use]
     pub fn get_session_dir(&self) -> Option<std::path::PathBuf> {
         let session_dir = self.merged.session_dir.as_ref()?;

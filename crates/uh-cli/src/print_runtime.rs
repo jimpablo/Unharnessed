@@ -1244,6 +1244,14 @@ async fn run_prompts_and_emit(
                 .run_pre_turn(engine, model, api_key.clone())
                 .await?;
             match wake {
+                uh_core::session_engine::wakes::Wake::Cells => {
+                    let Some(uh_core::session_engine::wakes::Wake::BashDone(messages)) =
+                        engine.claim_cell_wake().await
+                    else {
+                        continue;
+                    };
+                    engine.session.prompt_injected_messages(&messages).await
+                }
                 uh_core::session_engine::wakes::Wake::BashDone(messages) => {
                     engine.session.prompt_injected_messages(&messages).await
                 }

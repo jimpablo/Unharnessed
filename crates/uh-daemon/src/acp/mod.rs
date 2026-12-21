@@ -532,27 +532,50 @@ async fn handle_notification(method: String, params: Value, state: Arc<Mutex<Con
     // Only cancel the addressed session: aborting unconditionally would kill
     // whichever turn happens to be running, and leave the real turn's stop
     // reason wrong.
-    let session = {
+    let (session, idle, stop) = {
         let state = state.lock().await;
         let Some(entry) = state
             .session
             .as_ref()
-            .filter(|entry| entry.session.id == session_id && entry.prompt_task.is_some())
+            .filter(|entry| entry.session.id == session_id)
         else {
             return;
         };
         if entry.session.cancel_requested() {
             return;
         }
-        entry.session.clone()
+        // The same lock gates wake admission and clears the cancelled
+        // turn. Silence even a completion already signalled to the watcher
+        // before either can run, then do the async cleanup outside the lock.
+        let idle = entry.prompt_task.is_none();
+        if !idle {
+            entry.session.request_cancel();
+        }
+        (
+            entry.session.clone(),
+            idle,
+            entry.session.stop_background_cells(),
+        )
     };
-    session.request_cancel();
+    if idle {
+        // No turn to stop: what still runs is the cells left in the
+        // background. They stop, and their outcomes start no turn (they come
+        // with the next ipython result); `bash()` commands keep running.
+        stop.await;
+        return;
+    }
     // TS `requestAbort` aborts the in-flight auto-compaction too, not
     // just the agent loop: an arm summarizer must not outlive the turn
     // it was cancelling.
     session.abort_auto_compaction();
     session.agent().abort();
     session.agent().clear_all_queues();
+    // The cancel stops the session's work, the cells an earlier turn left in
+    // the background included: they stop quietly (their reports come with
+    // the next ipython result) and start no turn of their own. A cell the
+    // aborted call itself stops takes no second interrupt; `bash()`
+    // commands keep running.
+    stop.await;
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -10,6 +10,7 @@
 
 pub mod bootstrap;
 pub mod cancellation;
+pub mod cell_wake;
 pub mod live_kernels;
 pub mod manager;
 pub mod orphan_journal;

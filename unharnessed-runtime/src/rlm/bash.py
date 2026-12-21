@@ -22,7 +22,7 @@ from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 from . import _winjob
 
@@ -140,7 +140,8 @@ def _completion_reaches(
                 collect(callback)
             elif identity == ("asyncio.tasks", "_AsCompletedIterator._handle_completion"):
                 collect(base.__self__._done)
-            elif identity == (None, "Task.task_wakeup"):
+            elif getattr(base, "__name__", None) == "task_wakeup":
+                # Task subclasses have their own __qualname__ for this method.
                 task = getattr(callback, "__self__", None)
                 if isinstance(task, asyncio.Task):
                     pending.append(task)
@@ -403,6 +404,10 @@ class BashHandle:
         return self._buffer.text()
 
     def tail(self, n: int = 50) -> str:
+        if _current_cell_completion_context() is not None:
+            from . import repl
+
+            repl.note_handle_tail()
         self._released = True
         self._note_result_consumed()
         return "\n".join(self._buffer.text().splitlines()[-n:])
@@ -1007,6 +1012,12 @@ class BashHandle:
             self._background = self._released or cell_finished is None or cell_finished.is_set()
         return self._background
 
+    def __reduce__(self) -> NoReturn:
+        # Reviving a handle would resurrect a stale pid and raw fd numbers: dill
+        # restores the pickled pipe by reopening its fd number in the new kernel
+        # (and closing it), so a snapshot must never persist a live handle.
+        raise TypeError("cannot pickle 'BashHandle' object: live process handle")
+
     def __repr__(self) -> str:
         state = f"exit_code={self._result.exit_code}" if self._result else "running"
         return f"<BashHandle pid={self._pid} {state} command={self.command!r}>"
@@ -1339,6 +1350,74 @@ def _install_shutdown_hook() -> None:
     atexit.register(_kill_live_handles)
 
 
+_BASH_ACTIVITY_WIRE_CAP = 16_384
+
+
+def _cap_activity_rows(
+    frame: dict[str, Any],
+    rows: list[dict[str, Any]],
+    cap: int = _BASH_ACTIVITY_WIRE_CAP,
+) -> None:
+    """Drop rows in place so ``frame`` fits under ``cap`` in ``O(log N)`` encodes.
+
+    Finished rows drop oldest-first before any running row; at least one row
+    always remains. Removing ``k`` items from a non-singleton JSON array reduces
+    the serialized size by exactly ``len(json.dumps(removed))``.
+    """
+    if len(rows) <= 1:
+        return
+    excess = len(json.dumps(frame)) - cap
+    if excess <= 0:
+        return
+    eviction_order = [
+        index for index, row in enumerate(rows) if row.get("status") != "running"
+    ] + [
+        index for index, row in enumerate(rows) if row.get("status") == "running"
+    ]
+    droppable = eviction_order[: len(rows) - 1]
+    if len(json.dumps([rows[i] for i in droppable])) < excess:
+        rows[:] = [rows[eviction_order[-1]]]
+        return
+    lo, hi = 1, len(droppable)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(json.dumps([rows[i] for i in droppable[:mid]])) >= excess:
+            hi = mid
+        else:
+            lo = mid + 1
+    drop_set = set(droppable[:lo])
+    rows[:] = [row for index, row in enumerate(rows) if index not in drop_set]
+
+
+def _cap_tail_text(
+    frame: dict[str, Any],
+    tail: str,
+    *,
+    cap: int = _BASH_ACTIVITY_WIRE_CAP,
+    min_keep: int = 0,
+) -> str:
+    """Trim ``tail`` from the oldest end via binary search so ``frame`` fits under ``cap``."""
+    size = len(json.dumps(frame))
+    if size <= cap or not tail:
+        return tail
+    overhead = size - len(json.dumps(tail))
+    max_encoded_tail = cap - overhead
+    if max_encoded_tail < 2:
+        return "" if min_keep == 0 else tail[-min_keep:]
+    lo = min(min_keep, len(tail))
+    hi = len(tail)
+    if lo > 0 and len(json.dumps(tail[-lo:])) > max_encoded_tail:
+        return tail[-lo:]
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        candidate = tail[-mid:] if mid else ""
+        if len(json.dumps(candidate)) <= max_encoded_tail:
+            lo = mid
+        else:
+            hi = mid - 1
+    return tail[-lo:] if lo else ""
+
+
 def activity_request(action: str, activity_id: str | None = None, lines: int = 50) -> dict[str, Any]:
     """Inspect/stop only handles created by this kernel; called off the cell queue."""
     with _live_lock:
@@ -1368,27 +1447,20 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
         # until the response fits - finished rows drop before running ones,
         # so live processes never fall off the activity list while they
         # are still the ones the user can act on.
-        while len(json.dumps({"activities": rows})) > 16_384 and len(rows) > 1:
-            victim = next(
-                (index for index, row in enumerate(rows) if row["status"] != "running"),
-                0,
-            )
-            rows.pop(victim)
-        return {"activities": rows}
+        frame = {"activities": rows}
+        _cap_activity_rows(frame, rows)
+        return frame
     if action == "tail":
         if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= 200:
             raise ValueError("lines must be an integer between 1 and 200")
         # Each retained buffer is bounded, and the response has a further byte cap.
         tail = "\n".join(handle._buffer.text().splitlines()[-lines:])
-        payload = tail.encode("utf-8")[-16_384:].decode("utf-8", errors="replace")
+        payload = tail.encode("utf-8")[-_BASH_ACTIVITY_WIRE_CAP:].decode("utf-8", errors="replace")
         # json escaping can expand one character to six bytes, so a
         # byte-slice of the decoded text cannot bound the serialized size
         # alone. Trim the wrapped payload from the oldest end; the repl
         # handler enforces the same cap on the complete response frame.
-        while len(json.dumps({"tail": payload})) > 16_384:
-            excess = len(json.dumps({"tail": payload})) - 16_384
-            keep = max(1, len(payload) - excess // 6 - 1)
-            payload = payload[-keep:]
+        payload = _cap_tail_text({"tail": payload}, payload, min_keep=1)
         return {"activityId": activity_id, "tail": payload}
     if action == "kill":
         if handle._reaped:

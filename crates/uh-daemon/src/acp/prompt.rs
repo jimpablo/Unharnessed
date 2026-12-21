@@ -228,6 +228,14 @@ pub(super) async fn start_wake_turn(
     if closing || entry.prompt_task.is_some() || entry.session.cancel_requested() {
         return Err(wake);
     }
+    let wake = if matches!(wake, Wake::Cells) {
+        let Some(wake) = mode.engine.claim_cell_wake().await else {
+            return Ok(());
+        };
+        wake
+    } else {
+        wake
+    };
     let turn_id = entry.session.producer().begin_prompt().await;
     // The slot is set under the same lock the turn's settlement takes to
     // clear it, so a quick turn can never leave a finished task behind.
@@ -249,6 +257,7 @@ pub(super) async fn start_wake_turn(
 /// (a turn may have delivered it meanwhile: nothing runs then).
 async fn admit_wake(mode: &AcpModeState, wake: Wake) -> anyhow::Result<PromptOutcome> {
     match wake {
+        Wake::Cells => unreachable!("cell wake claimed under admission lock"),
         Wake::BashDone(messages) => {
             mode.engine
                 .session

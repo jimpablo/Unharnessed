@@ -365,6 +365,9 @@ struct AgentInner {
     model_override: Mutex<Option<AgentModelOverride>>,
     session_id: Option<String>,
     tool_execution: ToolExecutionMode,
+    /// Hears each message steered into the running turn (the session's
+    /// kernel ends a call's wait on a long cell with it).
+    steer_listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl AgentInner {
@@ -825,6 +828,7 @@ impl Agent {
             get_continuation_messages: Mutex::new(options.get_continuation_messages),
             output_limit_message: options.output_limit_message,
             model_override: Mutex::new(None),
+            steer_listener: Mutex::new(None),
             session_id: options.session_id,
             tool_execution: options
                 .tool_execution
@@ -1048,6 +1052,31 @@ impl Agent {
             .lock()
             .unwrap()
             .enqueue(message.into());
+        let listener = self.inner.steer_listener.lock().unwrap().clone();
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+
+    /// Hear each [`Agent::steer`], after its message is queued (`None` stops).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `steer_listener` mutex is poisoned (another thread
+    /// panicked while holding it).
+    pub fn set_steer_listener(&self, listener: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.inner.steer_listener.lock().unwrap() = listener;
+    }
+
+    /// Whether a steered message waits for the running turn to take it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `steering_queue` mutex is poisoned (another thread
+    /// panicked while holding it).
+    #[must_use]
+    pub fn has_queued_steering(&self) -> bool {
+        !self.inner.steering_queue.lock().unwrap().batches.is_empty()
     }
 
     /// Queue a message batch to run only after the agent would otherwise stop

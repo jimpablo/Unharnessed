@@ -80,6 +80,12 @@ pub enum AcpEngineEvent {
         tool_name: String,
         args: Value,
     },
+    /// A running tool's output so far (a cell's output while the call
+    /// waits): the client's view of the call, never the model's.
+    ToolExecutionUpdate {
+        tool_call_id: String,
+        partial_result: Value,
+    },
     ToolExecutionEnd {
         tool_call_id: String,
         tool_name: String,
@@ -231,6 +237,20 @@ pub fn acp_updates_for_event(
                 ..Default::default()
             })]
         }
+        AcpEngineEvent::ToolExecutionUpdate {
+            tool_call_id,
+            partial_result,
+        } => match tool_result_text(partial_result) {
+            // The call's content so far, replaced by each update and, at
+            // last, by its result.
+            Some(text) => vec![AcpSessionUpdate::ToolCallUpdate {
+                tool_call_id: tool_call_id.clone(),
+                status: None,
+                content: Some(vec![ToolCallContent::new(text)]),
+                meta: None,
+            }],
+            None => Vec::new(),
+        },
         AcpEngineEvent::ToolExecutionEnd {
             tool_call_id,
             tool_name,

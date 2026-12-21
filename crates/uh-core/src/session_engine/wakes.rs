@@ -20,7 +20,9 @@ use tokio::time::Instant;
 
 use super::engine::SessionEngine;
 use super::goal_driver::GOAL_BACKOFF_WAKE_MARKER_TEXT;
-use super::messages::{create_async_bash_completion_message, mark_async_bash_timeout};
+use super::messages::{
+    create_async_bash_completion_message, create_background_cell_message, mark_async_bash_timeout,
+};
 use super::provider_park::QUOTA_RESUME_MARKER_TEXT;
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 
@@ -31,8 +33,11 @@ const NOTICE_BATCH_MS: u64 = 2 * 60 * 1000;
 /// What wakes an idle session.
 #[derive(Debug, Clone)]
 pub enum Wake {
-    /// Detached `bash()` commands finished: the turn runs on these injected
-    /// `[bash-done ...]` rows (`AgentSession::prompt_injected_messages`).
+    /// A cell completion may be ready. Only claim it once the turn can run.
+    Cells,
+    /// Detached `bash()` commands or cells in the background finished: the
+    /// turn runs on these injected rows (`[bash-done ...]`, a cell's report;
+    /// `AgentSession::prompt_injected_messages`).
     BashDone(Vec<uh_types::session::CustomMessage>),
     /// A timed wake (quota reset, goal backoff): the turn runs on this
     /// marker prompt.
@@ -48,7 +53,7 @@ impl Wake {
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
-            Wake::BashDone(_) => "bash",
+            Wake::Cells | Wake::BashDone(_) => "bash",
             Wake::Marker(text) if *text == QUOTA_RESUME_MARKER_TEXT => "quota",
             Wake::Marker(_) | Wake::GoalContinuation => "goal",
         }
@@ -97,7 +102,7 @@ impl SessionWakes {
     /// needs no keeping: it stays owed until a boundary delivers it, and is
     /// judged due again.
     pub fn requeue(&self, wake: Wake) {
-        if !matches!(wake, Wake::GoalContinuation) {
+        if !matches!(wake, Wake::GoalContinuation | Wake::Cells) {
             self.state().requeued.push_front(wake);
         }
     }
@@ -223,8 +228,9 @@ impl SessionEngine {
 
     /// The cleanup after the goal completed (since the last call): the
     /// commands it left running stop without a notice and the queued notices
-    /// drop, so nothing wakes a session whose work is done. Returns whether
-    /// the goal had completed.
+    /// drop, and its cells still running in the background stop quietly
+    /// (their outcomes come with the next call), so nothing wakes a session
+    /// whose work is done. Returns whether the goal had completed.
     pub async fn stop_after_completed_goal(&self) -> bool {
         if !self.goal_driver.lock().await.take_completed() {
             return false;
@@ -234,13 +240,77 @@ impl SessionEngine {
             tracing::debug!("no commands to stop after the goal completed: {error:#}");
         }
         self.wakes.drop_notices();
+        self.provisioner.stop_background_cells().await;
         true
     }
 
-    /// Whether a `bash()` command of this session still runs, as the kernel
-    /// lists them (the goal's wait reads the same list). A failed list or a
-    /// dead kernel counts as none.
+    /// Stop the session's cells running in the background, quietly: their
+    /// outcomes wake nothing and come with the next ipython result (a cancel
+    /// while no turn runs).
+    pub fn stop_background_cells(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.provisioner.stop_background_cells()
+    }
+
+    /// `Wake::Cells` is only a readiness hint. Take and render the reports at
+    /// admission, never while an ACP turn still owns the prompt slot. A call
+    /// or cancel can win meanwhile, in which case there is no turn to start.
+    pub async fn claim_cell_wake(&self) -> Option<Wake> {
+        let now = now_ms();
+        // Cells that ended in the background: their reports go at once (a
+        // call that ran meanwhile would have carried them already), sharing
+        // one budget, each with its images.
+        let results: Vec<crate::tools::ipython::ExecuteResult> = self
+            .provisioner
+            .take_background_cells(true, None)
+            .await
+            .into_iter()
+            .map(|outcome| {
+                let mut result = super::runtime_wiring::convert_execute_result(outcome.result);
+                result.cell = result.cell.or(outcome.detached.cell);
+                result
+            })
+            .collect();
+        // Each report reaches the model inside its `<cell_output>` envelope:
+        // the envelopes share the reports' budget.
+        let envelope = super::messages::BACKGROUND_CELL_OUTPUT_OPEN.chars().count()
+            + super::messages::BACKGROUND_CELL_OUTPUT_CLOSE
+                .chars()
+                .count()
+            + 2;
+        let reports =
+            crate::tools::ipython::background_cell_reports(&results, envelope * results.len());
+        let cells: Vec<uh_types::session::CustomMessage> = results
+            .iter()
+            .zip(reports)
+            .map(|(result, report)| {
+                create_background_cell_message(
+                    report,
+                    result.cell,
+                    match result.status {
+                        crate::tools::ipython::ExecuteStatus::Ok => "ok",
+                        crate::tools::ipython::ExecuteStatus::Error => "error",
+                        crate::tools::ipython::ExecuteStatus::Aborted => "aborted",
+                    },
+                    &result.attachments,
+                    now,
+                )
+            })
+            .collect();
+        (!cells.is_empty()).then_some(Wake::BashDone(cells))
+    }
+
+    /// Whether a `bash()` command or a cell in the background of this session
+    /// still runs, as the kernel lists them (the goal's wait reads the same
+    /// list). A failed list or a dead kernel counts as none.
     async fn any_command_running(&self) -> bool {
+        if self.provisioner.has_owed_background_cells()
+            || self
+                .provisioner
+                .manager()
+                .is_some_and(|manager| manager.has_detached_cells())
+        {
+            return true;
+        }
         let Ok(listed) = self.bash_activity("list", None, 50).await else {
             return false;
         };
@@ -251,11 +321,15 @@ impl SessionEngine {
             .any(|row| row["status"] == "running")
     }
 
-    /// Whether a `bash()` command of this session still runs in the background.
+    /// Whether a `bash()` command or a cell of this session still runs in
+    /// the background, or a cell's completion is owed: from its detach until
+    /// its report is queued, even across a kernel replaced meanwhile.
     fn background_work(&self) -> bool {
-        self.provisioner
-            .manager()
-            .is_some_and(|manager| manager.has_background_work())
+        self.provisioner.has_owed_background_cells()
+            || self
+                .provisioner
+                .manager()
+                .is_some_and(|manager| manager.has_background_work())
     }
 
     /// The next wake due now, if any: a requeued wake first, then the queued
@@ -285,9 +359,13 @@ impl SessionEngine {
             )
         };
         let now = now_ms();
+        let cells = self.provisioner.has_background_cells();
         let mut state = self.wakes.state();
         if let Some(wake) = state.requeued.pop_front() {
             return Some(wake);
+        }
+        if cells {
+            return Some(Wake::Cells);
         }
         match goal_window {
             Some(at) => state.goal_wake_at_ms = Some(at),

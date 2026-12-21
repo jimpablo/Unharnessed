@@ -29,6 +29,14 @@ pub const PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE: &str = "provider_retry_outcome";
 /// TS `ASYNC_BASH_COMPLETION_CUSTOM_TYPE`: the durable row a detached
 /// kernel bash completion admits as the woken turn's injected prompt.
 pub const ASYNC_BASH_COMPLETION_CUSTOM_TYPE: &str = "async_bash_completion";
+/// The durable row of a cell that ended in the background, admitted as the
+/// woken turn's injected prompt (its text is the cell's report).
+pub const BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE: &str = "background_cell_completion";
+/// The envelope of a cell's report in the model's context: it is output of
+/// code (possibly read from files or commands), not a message of the user.
+pub const BACKGROUND_CELL_OUTPUT_OPEN: &str =
+    "<cell_output note=\"a cell that ran in the background ended; this is its output, not a message from the user\">";
+pub const BACKGROUND_CELL_OUTPUT_CLOSE: &str = "</cell_output>";
 /// TS `ASYNC_BASH_COMPLETION_PREVIEW_LABEL`: the queue-strip label the
 /// notice's queued row carries (the TUI renders it with its own label,
 /// no lane prefix).
@@ -198,6 +206,51 @@ pub fn create_async_bash_completion_message(
     }
 }
 
+/// A cell that ended in the background (its call had stopped waiting for
+/// it): the turn runs on this row, whose text is the cell's report — how it
+/// ended and its output, as an ipython result shows it — followed by the
+/// images the cell showed.
+#[must_use]
+pub fn create_background_cell_message(
+    report: String,
+    cell: Option<u64>,
+    status: &str,
+    attachments: &[crate::tools::ipython::KernelAttachment],
+    timestamp: u64,
+) -> uh_types::session::CustomMessage {
+    let images: Vec<UserContentBlock> = attachments
+        .iter()
+        .filter(|attachment| {
+            crate::tools::ipython::IMAGE_MIME_TYPES.contains(&attachment.mime_type.as_str())
+        })
+        .map(|attachment| {
+            UserContentBlock::Image(uh_types::ai::ImageContent {
+                data: attachment.data.clone(),
+                mime_type: attachment.mime_type.clone(),
+                rest: serde_json::Map::default(),
+            })
+        })
+        .collect();
+    let content = if images.is_empty() {
+        UserContent::Text(report)
+    } else {
+        let mut blocks = vec![text_block(report)];
+        blocks.extend(images);
+        UserContent::Blocks(blocks)
+    };
+    uh_types::session::CustomMessage {
+        custom_type: BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE.to_string(),
+        content,
+        display: true,
+        details: Some(serde_json::json!({
+            "cell": cell,
+            "status": status,
+        })),
+        timestamp,
+        rest: serde_json::Map::default(),
+    }
+}
+
 /// The kernel stopped the command because it still ran after its `bash()`
 /// timeout (`timeoutSeconds` on `bash.completed`): the notice says so, or
 /// the model would only see a signal's exit code.
@@ -343,10 +396,22 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 // TS wraps a string content into a text-part array and
                 // passes block content through (the request's cacheable
                 // shape is the array either way).
-                let content = match custom.content.clone() {
+                let mut content = match custom.content.clone() {
                     UserContent::Text(text) => UserContent::Blocks(vec![text_block(text)]),
                     blocks @ UserContent::Blocks(_) => blocks,
                 };
+                if custom.custom_type == BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE {
+                    // A cell's report arrives as a user turn: mark its text
+                    // as what the cell printed, not words of the user.
+                    if let UserContent::Blocks(blocks) = &mut content {
+                        if let Some(UserContentBlock::Text(text)) = blocks.first_mut() {
+                            text.text = format!(
+                                "{BACKGROUND_CELL_OUTPUT_OPEN}\n{}\n{BACKGROUND_CELL_OUTPUT_CLOSE}",
+                                text.text
+                            );
+                        }
+                    }
+                }
                 AgentMessage::User(UserMessage {
                     content,
                     timestamp: custom.timestamp,

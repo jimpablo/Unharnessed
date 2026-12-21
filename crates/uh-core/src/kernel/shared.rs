@@ -22,6 +22,10 @@ pub const KERNEL_ABORT_GRACE_MS: u64 = 1_000;
 pub const KERNEL_BUSY_REUSE_WAIT_MS: u64 = 5_000;
 pub const KERNEL_BUSY_INTERRUPT_INTERVAL_MS: u64 = 500;
 pub const KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE: &str = "The Python kernel is still running the previously interrupted cell. Wait and try again, or kill the kernel to start fresh.";
+/// A state request or an internal op cannot start while a cell runs in the
+/// background (user cells run beside it).
+pub const KERNEL_BUSY_BACKGROUND_CELL_MESSAGE: &str =
+    "The Python kernel is running a cell in the background, so this request cannot start until it ends.";
 
 /// Cap for unattributed background output buffered between and during cells.
 pub const MAX_BACKGROUND_OUTPUT_CHARS: usize = 64 * 1024;
@@ -125,21 +129,186 @@ pub struct KernelError {
     pub traceback: Vec<String>,
 }
 
+/// Where a captured text lost its middle to its cap: the kept text is the
+/// head and the tail joined, and `at` is the byte offset where they meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamCut {
+    /// Byte offset of the dropped middle in the kept text.
+    pub at: usize,
+    /// Characters dropped there.
+    pub omitted: usize,
+}
+
+/// The end of a text the runtime cut in transit (an error whose message
+/// outgrew the frame): its last characters, and how many characters lie
+/// between the head the frame kept and them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TextTail {
+    pub text: String,
+    pub omitted: usize,
+}
+
+/// The characters the kernel's record of a cell (`_out[N]`) could not keep,
+/// per part: what a result may promise to be readable there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecordLosses {
+    pub stdout: usize,
+    pub stderr: usize,
+    pub result: usize,
+    pub error: usize,
+    /// The record no longer keeps the cell at all (its total cap): nothing
+    /// may point to `_out[N]`.
+    pub evicted: bool,
+}
+
+impl RecordLosses {
+    /// The losses a runtime reports, `{part: characters}` (`dropped`).
+    #[must_use]
+    pub fn from_parts(parts: Option<&serde_json::Value>) -> Self {
+        let lost = |part: &str| {
+            parts
+                .and_then(|parts| parts.get(part))
+                .and_then(serde_json::Value::as_u64)
+                .map_or(0, |chars| chars as usize)
+        };
+        Self {
+            stdout: lost("stdout"),
+            stderr: lost("stderr"),
+            result: lost("result"),
+            error: lost("error"),
+            evicted: false,
+        }
+    }
+}
+
+/// Why a stop retired the kernel of the cell it stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireReason {
+    /// The cell took its interrupt, and its own code kept the kernel blocked.
+    Ignored,
+    /// Its own code kept the kernel blocked without taking the interrupt: a
+    /// call the interrupt cannot break (native code that never lets it in;
+    /// on Windows, any blocking call until it returns).
+    Unreachable,
+    /// It took its interrupt and kept running on a free loop.
+    Outlived,
+}
+
+/// Why a call stopped waiting for its cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetachReason {
+    /// The call's wait ran out.
+    #[default]
+    WaitBudget,
+    /// A message for the running turn arrived (the session's cell wake).
+    Steered,
+}
+
+/// A cell the call stopped waiting for: it keeps running, and its
+/// completion goes to [`ExecuteOptions::on_background_cell`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DetachedCell {
+    /// The cell's request id.
+    pub request_id: String,
+    /// The cell's number N (`<cell-N>`, `_out[N]`), when the kernel named it.
+    pub cell: Option<u64>,
+    /// How long the call waited, in milliseconds.
+    pub waited_ms: u64,
+    /// Why the call stopped waiting.
+    pub reason: DetachReason,
+    /// The cell had not started yet: blocking code of another cell held the
+    /// kernel (it starts once that code lets go, or is refused).
+    pub waiting: bool,
+    /// Characters of stdout and stderr the call's result already showed
+    /// (its head and tail, the rest named by `_out`): the completion's
+    /// report starts after them.
+    pub shown_stdout: usize,
+    pub shown_stderr: usize,
+}
+
+/// The session's count of cells whose call stopped waiting and whose
+/// completion is not delivered yet: a cell counts from its detach until
+/// its outcome is queued for the session, so nothing deciding the session
+/// is idle misses it, even when its kernel is replaced meanwhile.
+#[derive(Debug, Default)]
+pub struct PendingCompletions {
+    count: std::sync::atomic::AtomicUsize,
+}
+
+impl PendingCompletions {
+    /// The completions still owed.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count one completion as owed until the hold drops.
+    #[must_use]
+    pub fn acquire(self: &Arc<Self>) -> PendingCompletionHold {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PendingCompletionHold {
+            owner: Arc::clone(self),
+        }
+    }
+}
+
+/// One owed completion: released exactly once, when dropped.
+#[derive(Debug)]
+pub struct PendingCompletionHold {
+    owner: Arc<PendingCompletions>,
+}
+
+impl Drop for PendingCompletionHold {
+    fn drop(&mut self) {
+        self.owner
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The completion of a cell its call stopped waiting for.
+#[derive(Debug, Clone)]
+pub struct BackgroundCellOutcome {
+    pub detached: DetachedCell,
+    pub result: ExecuteResult,
+}
+
+/// Receives [`BackgroundCellOutcome`]s; called once per detached cell.
+pub type BackgroundCellCallback = Arc<dyn Fn(BackgroundCellOutcome) + Send + Sync>;
+
 /// Result of executing one cell.
 #[derive(Debug, Clone)]
 pub struct ExecuteResult {
+    /// The kept stdout: the whole stream, or its head and tail (see `stdout_cut`).
     pub stdout: String,
     pub stderr: String,
+    /// Where `stdout` lost its middle to the per-stream cap.
+    pub stdout_cut: Option<StreamCut>,
+    pub stderr_cut: Option<StreamCut>,
     /// Text of the cell's trailing expression value, if the cell produced one.
     pub result: Option<String>,
+    pub result_cut: Option<StreamCut>,
+    /// The cell's number N: `<cell-N>` in tracebacks, `_out[N]` in the kernel.
+    pub cell: Option<u64>,
+    /// Set when the call returned while the cell kept running.
+    pub detached: Option<DetachedCell>,
     /// Diffs emitted via display events, in order.
     pub diffs: Option<Vec<KernelDiffDisplay>>,
     /// Media attachments emitted via display events, in order.
     pub attachments: Option<Vec<KernelAttachment>>,
     /// Output that arrived without this cell's id (user threads, other cells' leftovers, raw fd writes).
     pub background_output: Option<String>,
+    /// Where `background_output` lost its middle to its cap.
+    pub background_output_cut: Option<StreamCut>,
     pub status: ExecuteStatus,
     pub error: Option<KernelError>,
+    /// The end of the error's last traceback line when the runtime cut it
+    /// in transit (the error event keeps its head).
+    pub error_tail: Option<TextTail>,
+    /// What the kernel's record of the cell (`_out[N]`) could not keep.
+    pub record_losses: RecordLosses,
+    /// A real BashHandle.tail call, not a read of arbitrary data.
+    pub handle_tail: bool,
     pub duration_ms: u64,
 }
 
@@ -150,8 +319,24 @@ pub struct ExecuteOptions {
     pub signal: Option<crate::kernel::cancellation::AbortSignal>,
     /// Streaming callback for stdout/stderr chunks.
     pub on_stream: Option<StreamCallback>,
-    /// Cap stdout / stderr / result at this many characters. Default 65536.
+    /// Cap stdout / stderr / result at this many characters, keeping their
+    /// head and tail. Default 65536.
     pub max_output_chars: Option<usize>,
+    /// How long this call waits for its cell, from the request write: a cell
+    /// still running then keeps running while the call returns its output so
+    /// far ([`ExecuteResult::detached`]). `None` or 0: wait until it settles.
+    /// Only user cells honor it.
+    pub wait_ms: Option<u64>,
+    /// Receives the completion of this call's cell when the call stopped
+    /// waiting for it (`None`: the cell still runs, its completion is dropped).
+    pub on_background_cell: Option<BackgroundCellCallback>,
+    /// Ends the call's wait early, leaving the cell running: the session's
+    /// signal that a message for the running turn arrived. Only user cells
+    /// with a wait (`wait_ms`) honor it.
+    pub wake: Option<crate::kernel::cell_wake::CellWake>,
+    /// Counts this call's cell from its detach until its completion went to
+    /// `on_background_cell` (see [`PendingCompletions`]).
+    pub pending_completions: Option<Arc<PendingCompletions>>,
     /// Synthetic host cell (snapshot/restore/list); excluded from lastCellCode attribution.
     pub internal: bool,
     /// The protocol repair's own request; exempt from waiting on the repair it belongs to.

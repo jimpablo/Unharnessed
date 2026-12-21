@@ -22,12 +22,14 @@ use crate::kernel::live_kernels;
 use crate::kernel::orphan_journal;
 use crate::kernel::protocol::{parse_event, Event, Request, REPL_PROTOCOL_VERSION};
 use crate::kernel::shared::{
-    parse_attachment_display, parse_diff_display, ExecuteOptions, ExecuteResult, ExecuteStatus,
-    HostRequestPayload, KernelAttachment, KernelChange, KernelChangeListener, KernelDiffDisplay,
-    KernelError, KernelManagerOptions, KernelShutdownOptions, StreamName, ATTACHMENT_DISPLAY_MIME,
-    BASH_ACTIVITY_DISPLAY_MIME, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS,
-    DIFF_DISPLAY_MIME, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, KERNEL_ABORT_GRACE_MS,
-    KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
+    parse_attachment_display, parse_diff_display, DetachReason, DetachedCell, ExecuteOptions,
+    ExecuteResult, ExecuteStatus, HostRequestPayload, KernelAttachment, KernelChange,
+    KernelChangeListener, KernelDiffDisplay, KernelError, KernelManagerOptions,
+    KernelShutdownOptions, RecordLosses, RetireReason, StreamCallback, StreamCut, StreamName,
+    TextTail, ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME, DEFAULT_MAX_OUTPUT_CHARS,
+    DEFAULT_SNAPSHOT_DEBOUNCE_MS, DIFF_DISPLAY_MIME, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS,
+    KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
+    KERNEL_BUSY_BACKGROUND_CELL_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
     KERNEL_BUSY_REUSE_WAIT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS, KERNEL_STDERR_LOG_BUDGET_MARKER,
     MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS, MAX_KERNEL_STDERR_CHARS,
     MAX_KERNEL_STDERR_LOG_BYTES, RESTORE_EXECUTION_TIMEOUT_MS, SNAPSHOT_EXECUTION_TIMEOUT_MS,
@@ -38,6 +40,25 @@ use crate::kernel::state_snapshot::{
 };
 
 const READY_TIMEOUT_MS: u64 = 30_000;
+/// What a listing of MCP servers may take beyond one per-server timeout.
+const MCP_STATUS_SETTLE_MARGIN_MS: u64 = 5_000;
+/// How long a `cells` request may take, its write included.
+const CELL_NUMBER_QUERY_MS: u64 = 1_000;
+/// How many times a detach asks for a number the kernel did not give yet.
+const CELL_NUMBER_QUERY_ATTEMPTS: usize = 3;
+const CELL_STOP_WRITE_MS: u64 = 3_000;
+const CELL_STOP_RECHECK_MS: u64 = 250;
+/// Give a peer time to yield; otherwise let the caller retry.
+const CELL_STOP_BLOCKED_MS: u64 = 4_000;
+/// One confirmed synchronous stall after delivery, as for cell admission.
+const CELL_STOP_HELD_MS: u64 = 5_000;
+/// How long after its interrupt a cell that took it may run on, on a free
+/// loop (an async cleanup in a `finally`, or a cell that swallows the
+/// cancel), before its kernel is retired.
+const CELL_STOP_OUTLIVE_MS: u64 = 10_000;
+/// How long a wait that a message for the turn would end gives a cell that
+/// may be about to finish (its own result then comes inline).
+const CELL_WAKE_SETTLE_MS: u64 = 750;
 const REPAIR_STEP_TIMEOUT_MS: u64 = 30_000;
 /// Largest legit frame is an attachment display event, base64 capped at
 /// `MAX_ATTACHMENT_DATA_CHARS`; a line that cannot complete within this ceiling
@@ -62,6 +83,27 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Wait until the execution behind `settled_rx` settled (`true`) or the
+/// deadline passed (`false`).
+async fn wait_settled(
+    settled_rx: &mut tokio::sync::watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    loop {
+        if *settled_rx.borrow_and_update() {
+            return true;
+        }
+        tokio::select! {
+            changed = settled_rx.changed() => {
+                if changed.is_err() {
+                    return true;
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => return *settled_rx.borrow(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KernelState {
     Idle,
@@ -76,18 +118,21 @@ struct ExitInfo {
     signal: Option<i32>,
 }
 
+/// Which running requests a new request must wait out before it starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// Internal ops and state requests: every running request.
+    Exclusive,
+    /// A user cell: attached requests only, so it runs beside cells in the
+    /// background (the kernel refuses it while one runs synchronous code).
+    BesideDetached,
+}
+
 /// Fields of a settled execution shared with the stdout reader task.
 #[derive(Default)]
-// The mirrored TS API shape is deliberate (the booleans are the
-// product's own surface, not a refactor target).
-#[allow(clippy::struct_excessive_bools)]
-struct ExecBuffers {
-    stdout: String,
-    stderr: String,
-    stdout_chars: usize,
-    stderr_chars: usize,
-    stdout_truncated: bool,
-    stderr_truncated: bool,
+pub(crate) struct ExecBuffers {
+    stdout: HeadTailBuffer,
+    stderr: HeadTailBuffer,
     result: Option<String>,
     diffs: Vec<KernelDiffDisplay>,
     attachments: Vec<KernelAttachment>,
@@ -95,6 +140,7 @@ struct ExecBuffers {
     background_output: String,
     background_output_chars: usize,
     background_output_truncated: bool,
+    background_tail: requests::BackgroundTail,
     error: Option<KernelError>,
     status: ExecuteStatus,
     done_fields: Option<Value>,
@@ -107,6 +153,22 @@ pub(crate) struct ActiveExecution {
     started: Instant,
     max_chars: usize,
     opts: ExecuteOptions,
+    /// Live stdout/stderr callback of the waiting call; taken at the detach,
+    /// so a cell in the background stops forwarding chunks to it.
+    on_stream: Mutex<Option<StreamCallback>>,
+    /// The call stopped waiting (its wait ran out): the result goes to the
+    /// call's background sink, and no new cell's reuse wait interrupts it.
+    detached: AtomicBool,
+    /// The cell's number in the kernel (`<cell-N>`), once the kernel named it.
+    cell: Mutex<Option<u64>>,
+    /// When a stop (the call's abort, `stop_cell`, a cancel) first sent the
+    /// cell its interrupt: a second stop never sends another one, which
+    /// would cancel again a cell already cleaning up after the first.
+    interrupted_at: Mutex<Option<tokio::time::Instant>>,
+    /// `true` once the execution settled, was rejected, or retired: every
+    /// watcher selects on it, so no task outlives the execution waiting for
+    /// a signal that will never fire.
+    settled_tx: tokio::sync::watch::Sender<bool>,
     /// The request runs user-namespace code (an execute — the bootstrap
     /// class included, internal or not): its settle can rebind or mutate
     /// names, which ends the capture-freshness memo's description.
@@ -129,15 +191,195 @@ impl InternalExecuteResult {
             result: ExecuteResult {
                 stdout: String::new(),
                 stderr: String::new(),
+                stdout_cut: None,
+                stderr_cut: None,
                 result: None,
+                result_cut: None,
+                cell: None,
+                detached: None,
                 diffs: None,
                 attachments: None,
                 background_output: None,
+                background_output_cut: None,
                 status: ExecuteStatus::Aborted,
                 error: None,
+                error_tail: None,
+                record_losses: RecordLosses::default(),
+                handle_tail: false,
                 duration_ms: started.elapsed().as_millis() as u64,
             },
             done_fields: None,
+        }
+    }
+
+    /// The early return of a call that stopped waiting: the cell keeps
+    /// running; the result carries its output so far, and what the cell's
+    /// record lost of it so far.
+    fn detached(
+        started: Instant,
+        detached: DetachedCell,
+        (stdout, stdout_cut): (String, Option<StreamCut>),
+        (stderr, stderr_cut): (String, Option<StreamCut>),
+        record_losses: RecordLosses,
+    ) -> Self {
+        Self {
+            result: ExecuteResult {
+                stdout,
+                stderr,
+                stdout_cut,
+                stderr_cut,
+                result: None,
+                result_cut: None,
+                cell: detached.cell,
+                detached: Some(detached),
+                diffs: None,
+                attachments: None,
+                background_output: None,
+                background_output_cut: None,
+                status: ExecuteStatus::Ok,
+                error: None,
+                error_tail: None,
+                record_losses,
+                handle_tail: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            },
+            done_fields: None,
+        }
+    }
+}
+
+/// The outcome of a [`ReplKernelManager::stop_cell`] request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellStop {
+    /// No cell with that number runs in the background.
+    NotRunning,
+    /// The cell stopped on its interrupt.
+    Stopped,
+    /// The cell kept running after its stop, so its kernel was retired
+    /// (`why`).
+    KernelRetired { why: RetireReason },
+    /// The cell could not take its interrupt yet: other code holds the
+    /// kernel's only thread (`holder`: that cell's number, when the kernel
+    /// knows it for sure). Its cancel stays pending: it stops once that code
+    /// lets go.
+    Blocked { holder: Option<u64> },
+    /// The kernel did not answer: native code holding Python's GIL freezes
+    /// its threads. Nothing was restarted; `sent`: the cell's interrupt went
+    /// out, and lands once that code returns.
+    Unresponsive { sent: bool },
+}
+
+/// How long a cell that took its interrupt may run on before its kernel is
+/// retired, in seconds (for the messages that say so).
+#[must_use]
+pub fn cell_stop_outlive_seconds() -> u64 {
+    CELL_STOP_OUTLIVE_MS / 1000
+}
+
+/// Whose code holds the kernel's loop thread, as `cells` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LoopHolder {
+    /// The request id of the running cell whose code it is: its body or
+    /// finishing work, a task it created, a callback it scheduled (`None`:
+    /// code no running cell owns, or the kernel cannot tell whose).
+    request_id: Option<String>,
+    /// That cell's number; unconfirmed, only the cell where the running code
+    /// was written.
+    cell: Option<u64>,
+    /// `request_id` and `cell` name the cell whose code holds the loop for
+    /// sure; a stop never acts on a guess.
+    confirmed: bool,
+}
+
+/// The kernel's answer to `cells`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CellsReply {
+    /// Cell numbers by request id: running cells, and waiting ones whose
+    /// number was reserved.
+    numbers: HashMap<String, u64>,
+    /// Execute requests not started yet.
+    waiting: HashSet<String>,
+    /// Whose code holds the loop thread; `None` while the loop waits for
+    /// events (nothing holds it).
+    holder: Option<LoopHolder>,
+    /// Interrupted cells whose cancel the loop has not delivered yet.
+    cancel_pending: HashSet<String>,
+    /// Positive acknowledgement of delivery, not merely a signal sent.
+    interrupt_delivered: HashSet<String>,
+    /// What the record (`_out[N]`) of each numbered cell lost so far.
+    losses: HashMap<String, RecordLosses>,
+    /// A bounded snapshot for completions still awaiting delivery.
+    records: HashMap<u64, RecordLosses>,
+    /// The loop's progress probe: the one this request sent, and the last one
+    /// the loop ran. The loop made progress since an earlier reply once it
+    /// ran that reply's probe.
+    probe_sent: Option<u64>,
+    probe_seen: u64,
+}
+
+impl CellsReply {
+    fn parse(fields: &Value) -> Self {
+        let strings = |key: &str| -> HashSet<String> {
+            fields
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        };
+        let mut losses: HashMap<String, RecordLosses> = fields
+            .get("dropped")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(id, parts)| (id.clone(), RecordLosses::from_parts(Some(parts))))
+            .collect();
+        for id in strings("unrecorded") {
+            losses.entry(id).or_default().evicted = true;
+        }
+        Self {
+            numbers: fields
+                .get("cells")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, number)| Some((id.clone(), number.as_u64()?)))
+                .collect(),
+            waiting: strings("waiting"),
+            holder: fields
+                .get("loop")
+                .and_then(Value::as_object)
+                .map(|holder| LoopHolder {
+                    request_id: holder.get("id").and_then(Value::as_str).map(str::to_string),
+                    cell: holder.get("cell").and_then(Value::as_u64),
+                    confirmed: holder
+                        .get("confirmed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }),
+            cancel_pending: strings("cancel_pending"),
+            interrupt_delivered: strings("interrupt_delivered"),
+            losses,
+            records: fields
+                .get("records")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(n, parts)| {
+                    Some((n.parse().ok()?, RecordLosses::from_parts(Some(parts))))
+                })
+                .collect(),
+            probe_sent: fields
+                .get("probe")
+                .and_then(|probe| probe.get("sent"))
+                .and_then(Value::as_u64),
+            probe_seen: fields
+                .get("probe")
+                .and_then(|probe| probe.get("seen"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         }
     }
 }
@@ -334,8 +576,13 @@ struct Guarded {
     pending_background_output: String,
     pending_background_output_chars: usize,
     pending_background_output_truncated: bool,
+    /// What did not fit the head of `pending_background_output`.
+    pending_background_tail: requests::BackgroundTail,
     flushing_snapshot_for_dispose: bool,
     protocol_repair: Option<Arc<RepairHandle>>,
+    /// A protocol repair is killing its child to settle at Idle: the kernel
+    /// reads Shutdown meanwhile, but is not defunct.
+    discarding: bool,
     kernel_stderr: String,
     background_bash_handles: HashMap<String, i32>,
     handled_host_request_ids: (HashSet<String>, VecDeque<String>),
@@ -344,7 +591,9 @@ struct Guarded {
     /// Resolvers for the out-of-band requests (bash activity, variables).
     side_waiters: HashMap<String, oneshot::Sender<Value>>,
     host_inflight: Vec<tokio::task::JoinHandle<()>>,
-    active_execution: Option<Arc<ActiveExecution>>,
+    /// Running requests, oldest first: at most one the caller still waits
+    /// for, beside cells in the background.
+    active_executions: Vec<Arc<ActiveExecution>>,
     /// Source of the most recently started cell, retained after it finishes so
     /// rlm.run spawns from detached asyncio tasks (cell already idle) can
     /// still attribute their spawning program.
@@ -414,6 +663,284 @@ impl Inner {
         }
     }
 
+    /// The running request `id` names.
+    fn execution_for(&self, id: &str) -> Option<Arc<ActiveExecution>> {
+        lock(&self.guarded)
+            .active_executions
+            .iter()
+            .find(|execution| execution.request_id == id)
+            .cloned()
+    }
+
+    /// Whether a cell runs in the background.
+    pub(crate) fn has_detached_execution(&self) -> bool {
+        lock(&self.guarded)
+            .active_executions
+            .iter()
+            .any(|execution| execution.detached.load(Ordering::SeqCst))
+    }
+
+    /// The cell in the background numbered `cell`, as far as the kernel named it.
+    fn detached_execution_numbered(&self, cell: u64) -> Option<Arc<ActiveExecution>> {
+        lock(&self.guarded)
+            .active_executions
+            .iter()
+            .find(|execution| {
+                execution.detached.load(Ordering::SeqCst) && *lock(&execution.cell) == Some(cell)
+            })
+            .cloned()
+    }
+
+    /// Whether the execution still runs here: listed and not settled.
+    pub(crate) fn execution_is_live(&self, execution: &Arc<ActiveExecution>) -> bool {
+        self.execution_is_listed(execution) && !lock(&execution.buffers).settled
+    }
+
+    /// Whether the execution is one of the running requests.
+    fn execution_is_listed(&self, execution: &Arc<ActiveExecution>) -> bool {
+        lock(&self.guarded)
+            .active_executions
+            .iter()
+            .any(|active| Arc::ptr_eq(active, execution))
+    }
+
+    /// Drop a request that never ran (its write failed or never happened).
+    pub(crate) fn remove_active_execution(&self, execution: &Arc<ActiveExecution>) {
+        let removed = {
+            let mut g = lock(&self.guarded);
+            let before = g.active_executions.len();
+            g.active_executions
+                .retain(|active| !Arc::ptr_eq(active, execution));
+            before != g.active_executions.len()
+        };
+        execution.notify_terminated();
+        if removed {
+            self.busy_notify.notify_waiters();
+        }
+    }
+
+    /// Ask the kernel about its cells (out-of-band, answered without the
+    /// loop), reserving numbers for the waiting requests in `reserve`.
+    /// `None` when it did not answer in time, the write included.
+    pub(crate) async fn query_cells(&self, reserve: &[String]) -> Option<CellsReply> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        lock(&self.guarded).side_waiters.insert(id.clone(), tx);
+        let mut frame = json!({"type": "cells", "id": id});
+        if !reserve.is_empty() {
+            frame["reserve"] = json!(reserve);
+        }
+        let reply = tokio::time::timeout(Duration::from_millis(CELL_NUMBER_QUERY_MS), async {
+            self.write_line(&frame).await.ok()?;
+            rx.await.ok()
+        })
+        .await;
+        lock(&self.guarded).side_waiters.remove(&id);
+        let reply = CellsReply::parse(&reply.ok()??);
+        for (request_id, cell) in &reply.numbers {
+            if let Some(execution) = self.execution_for(request_id) {
+                *lock(&execution.cell) = Some(*cell);
+            }
+        }
+        Some(reply)
+    }
+
+    /// Send `execution` its interrupt, unless a stop already did: one cell
+    /// takes one interrupt, whoever stops it (its call's abort, `stop_cell`,
+    /// a cancel). Returns when it was first sent.
+    pub(crate) async fn interrupt_once(
+        &self,
+        execution: &Arc<ActiveExecution>,
+        deadline: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let first = {
+            let mut sent = lock(&execution.interrupted_at);
+            if let Some(at) = *sent {
+                return at;
+            }
+            let now = tokio::time::Instant::now();
+            *sent = Some(now);
+            now
+        };
+        if self.execution_is_live(execution) {
+            tokio::select! {
+                _ = self.interrupt(Some(&execution.request_id)) => {}
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+        first
+    }
+
+    /// Interrupt once. The write deadline bounds the send, not the cleanup:
+    /// the first positive acknowledgement starts the grace period.
+    pub(crate) async fn stop_execution(
+        self: &Arc<Self>,
+        execution: &Arc<ActiveExecution>,
+    ) -> CellStop {
+        let mut settled_rx = execution.settled_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(CELL_STOP_WRITE_MS);
+        self.interrupt_once(execution, deadline).await;
+        self.diagnose_ignored_interrupt(execution, &mut settled_rx)
+            .await
+    }
+
+    /// Retire only on evidence about this execution. Its own code stalling
+    /// the loop for [`CELL_STOP_HELD_MS`] counts whether or not the interrupt
+    /// reached it: on Windows the interrupt lands only once a blocking call
+    /// returns, and native code may never let it in. After a confirmed
+    /// delivery, a cleanup on a free loop gets [`CELL_STOP_OUTLIVE_MS`]. Time
+    /// spent behind other code never counts, a retry sends no second signal,
+    /// and a kernel that does not answer proves nothing.
+    pub(crate) async fn diagnose_ignored_interrupt(
+        &self,
+        execution: &Arc<ActiveExecution>,
+        settled_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> CellStop {
+        use tokio::time::Instant;
+        let request_id = execution.request_id.as_str();
+        let mut blocked_since = Instant::now();
+        let mut delivered_since = None;
+        let mut held_since = None;
+        let mut previous_probe = None;
+        loop {
+            let recheck = Instant::now() + Duration::from_millis(CELL_STOP_RECHECK_MS);
+            if wait_settled(settled_rx, recheck).await {
+                return CellStop::Stopped;
+            }
+            let Some(reply) = self.query_cells(&[]).await else {
+                // Native code holding Python's GIL freezes the runtime's
+                // threads too; the interrupt waits in the pipe meanwhile.
+                return CellStop::Unresponsive { sent: true };
+            };
+            let now = Instant::now();
+            if !reply.numbers.contains_key(request_id) && !reply.waiting.contains(request_id) {
+                // Its done is in transit.
+                wait_settled(
+                    settled_rx,
+                    now + Duration::from_millis(CELL_NUMBER_QUERY_MS),
+                )
+                .await;
+                return CellStop::Stopped;
+            }
+            let progressed = previous_probe.is_some_and(|probe| reply.probe_seen >= probe);
+            let stalled = previous_probe.is_some() && !progressed;
+            previous_probe = reply.probe_sent;
+            let delivered = reply.interrupt_delivered.contains(request_id)
+                && !reply.cancel_pending.contains(request_id)
+                && !reply.waiting.contains(request_id);
+            let holder = reply.holder.as_ref().filter(|h| h.confirmed);
+            let own = holder.is_some_and(|h| h.request_id.as_deref() == Some(request_id));
+            let free = reply.holder.is_none() || progressed;
+            if own && stalled {
+                // One continuous stall by its own code: any progress, or
+                // another occupant, starts the count over.
+                blocked_since = now;
+                if now.duration_since(*held_since.get_or_insert(now))
+                    >= Duration::from_millis(CELL_STOP_HELD_MS)
+                {
+                    let why = if delivered {
+                        RetireReason::Ignored
+                    } else {
+                        RetireReason::Unreachable
+                    };
+                    return if self.retire_for_ignored_interrupt(execution, why) {
+                        CellStop::KernelRetired { why }
+                    } else {
+                        CellStop::Stopped
+                    };
+                }
+                continue;
+            }
+            held_since = None;
+            if delivered && (own || free) {
+                blocked_since = now;
+                let since = *delivered_since.get_or_insert(now);
+                if free && now.duration_since(since) >= Duration::from_millis(CELL_STOP_OUTLIVE_MS)
+                {
+                    let why = RetireReason::Outlived;
+                    return if self.retire_for_ignored_interrupt(execution, why) {
+                        CellStop::KernelRetired { why }
+                    } else {
+                        CellStop::Stopped
+                    };
+                }
+                continue;
+            }
+            delivered_since = None;
+            if now.duration_since(blocked_since) >= Duration::from_millis(CELL_STOP_BLOCKED_MS) {
+                // Other code holds the loop, or the cancel has yet to reach it.
+                return CellStop::Blocked {
+                    holder: holder.filter(|_| !own).and_then(|h| h.cell),
+                };
+            }
+        }
+    }
+
+    /// A cell in the background settled: capture the namespace it may have
+    /// changed, tell the live view, and hear the settlement once nothing runs
+    /// in the background any more.
+    pub(crate) fn after_background_cell_settled(self: &Arc<Self>) {
+        if self.is_running_state() {
+            let manager = ReplKernelManager {
+                inner: Arc::clone(self),
+            };
+            manager.schedule_snapshot();
+        }
+        self.notify_change(KernelChange::Cell);
+        let idle = {
+            let g = lock(&self.guarded);
+            g.background_bash_handles.is_empty()
+                && !g
+                    .active_executions
+                    .iter()
+                    .any(|execution| execution.detached.load(Ordering::SeqCst))
+        };
+        if idle {
+            self.notify_background_work_settled();
+        }
+    }
+
+    /// A cell in the background kept running after its stop (`why`). Retire
+    /// the kernel (the next call starts a new one, which revives the last
+    /// snapshot). The cell settles with an error naming it. Its done and the retirement race:
+    /// whichever settles the cell first wins, under the cell's lock, and
+    /// only a won retirement kills the kernel (`true`).
+    pub(crate) fn retire_for_ignored_interrupt(
+        &self,
+        execution: &Arc<ActiveExecution>,
+        why: RetireReason,
+    ) -> bool {
+        let mut buffers = lock(&execution.buffers);
+        if buffers.settled || !self.execution_is_listed(execution) {
+            return false;
+        }
+        buffers.status = ExecuteStatus::Error;
+        let why = match why {
+            RetireReason::Ignored => "The cell ignored its interrupt".to_string(),
+            RetireReason::Unreachable => format!(
+                "The cell's own code kept the kernel blocked for {} s in a call its interrupt cannot break",
+                CELL_STOP_HELD_MS / 1000
+            ),
+            RetireReason::Outlived => format!(
+                "The cell was still running {} s after its interrupt reached it",
+                cell_stop_outlive_seconds()
+            ),
+        };
+        buffers.error = Some(KernelError {
+            ename: "KernelRestarted".to_string(),
+            evalue: format!(
+                "{why}, so the kernel was restarted; variables not saved in its last snapshot are lost."
+            ),
+            traceback: Vec::new(),
+        });
+        self.settle_locked(execution, buffers, true);
+        self.supersede_protocol_repair();
+        lock(&self.guarded).state = KernelState::Shutdown;
+        live_kernels::remove_inner(self);
+        self.cleanup_resources(Signal::Kill);
+        true
+    }
+
     /// Fire the embedding's background-work settlement notice (TS
     /// `ReplKernelManager`'s `onBackgroundWorkSettled`): the settlement is
     /// already recorded on the activity map, so a host-callback panic
@@ -433,6 +960,21 @@ impl Inner {
                 "background work settled callback failed: {reason}"
             ));
         }
+    }
+}
+
+impl ActiveExecution {
+    /// Mark the execution terminal and wake its watchers: they exit instead
+    /// of awaiting a stop signal that will never fire.
+    pub(crate) fn notify_terminated(&self) {
+        let _ = self.settled_tx.send_if_modified(|settled| {
+            if *settled {
+                false
+            } else {
+                *settled = true;
+                true
+            }
+        });
     }
 }
 
@@ -458,7 +1000,8 @@ mod snapshot;
 mod startup;
 mod teardown;
 
-use requests::{append_truncated, describe_failure, Signal};
+pub(crate) use requests::strip_runtime_cut_marker;
+use requests::{cut_text, describe_failure, HeadTailBuffer, Signal};
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -491,15 +1034,17 @@ impl ReplKernelManager {
                 pending_background_output: String::new(),
                 pending_background_output_chars: 0,
                 pending_background_output_truncated: false,
+                pending_background_tail: requests::BackgroundTail::default(),
                 flushing_snapshot_for_dispose: false,
                 protocol_repair: None,
+                discarding: false,
                 kernel_stderr: String::new(),
                 background_bash_handles: HashMap::new(),
                 handled_host_request_ids: (HashSet::new(), VecDeque::new()),
                 pending_done_waiters: HashMap::new(),
                 side_waiters: HashMap::new(),
                 host_inflight: Vec::new(),
-                active_execution: None,
+                active_executions: Vec::new(),
                 last_cell_code: None,
                 ready_tx: None,
             }),
@@ -530,9 +1075,87 @@ impl ReplKernelManager {
         self.inner.options.session_id.as_deref()
     }
 
+    /// Whether a `bash()` command or a cell still runs in the background.
     #[must_use]
     pub fn has_background_work(&self) -> bool {
-        !lock(&self.inner.guarded).background_bash_handles.is_empty()
+        let g = lock(&self.inner.guarded);
+        !g.background_bash_handles.is_empty()
+            || g.active_executions
+                .iter()
+                .any(|execution| execution.detached.load(Ordering::SeqCst))
+    }
+
+    /// Whether a cell runs in the background (its call stopped waiting).
+    #[must_use]
+    pub fn has_detached_cells(&self) -> bool {
+        self.inner.has_detached_execution()
+    }
+
+    /// Only the current, running kernel can promise a read from `_out`.
+    pub(crate) async fn output_records(&self) -> Option<HashMap<u64, RecordLosses>> {
+        let reply = self.inner.query_cells(&[]).await?;
+        self.is_running().then_some(reply.records)
+    }
+
+    /// The request ids of the cells running in the background.
+    #[must_use]
+    pub fn detached_cell_ids(&self) -> Vec<String> {
+        lock(&self.inner.guarded)
+            .active_executions
+            .iter()
+            .filter(|execution| execution.detached.load(Ordering::SeqCst))
+            .map(|execution| execution.request_id.clone())
+            .collect()
+    }
+
+    /// Stop every cell running in the background, each like `stop_cell`.
+    pub fn stop_detached_cells(
+        &self,
+    ) -> impl std::future::Future<Output = Vec<CellStop>> + Send + 'static {
+        let executions: Vec<Arc<ActiveExecution>> = lock(&self.inner.guarded)
+            .active_executions
+            .iter()
+            .filter(|execution| execution.detached.load(Ordering::SeqCst))
+            .cloned()
+            .collect();
+        let inner = self.inner.clone();
+        async move {
+            futures::future::join_all(
+                executions
+                    .iter()
+                    .map(|execution| inner.stop_execution(execution)),
+            )
+            .await
+        }
+    }
+
+    /// Stop the cell numbered `cell` that runs in the background: interrupt
+    /// it (a cell still waiting to start never starts), and retire its
+    /// kernel only when the cell itself ignores the interrupt. Resolves once
+    /// it settled, its kernel was retired, or other code holding the
+    /// kernel's thread keeps its cancel pending.
+    pub async fn stop_cell(&self, cell: u64) -> CellStop {
+        let mut execution = self.inner.detached_execution_numbered(cell);
+        if execution.is_none() {
+            // Numbers the kernel never reported yet: one `cells` names them all.
+            let unnumbered: Vec<String> = lock(&self.inner.guarded)
+                .active_executions
+                .iter()
+                .filter(|e| e.detached.load(Ordering::SeqCst) && lock(&e.cell).is_none())
+                .map(|e| e.request_id.clone())
+                .collect();
+            if !unnumbered.is_empty() {
+                if self.inner.query_cells(&unnumbered).await.is_none() {
+                    // A frozen kernel cannot say which cell runs under it.
+                    return CellStop::Unresponsive { sent: false };
+                }
+                execution = self.inner.detached_execution_numbered(cell);
+            }
+        }
+        let Some(execution) = execution else {
+            return CellStop::NotRunning;
+        };
+        self.inner.stop_execution(&execution).await
     }
 
     /// Process id of the spawned kernel child, when present. Used by tests and
@@ -550,7 +1173,8 @@ impl ReplKernelManager {
     /// Terminal: the kernel died or was torn down; only a fresh manager can serve again.
     #[must_use]
     pub fn is_defunct(&self) -> bool {
-        lock(&self.inner.guarded).state == KernelState::Shutdown
+        let g = lock(&self.inner.guarded);
+        g.state == KernelState::Shutdown && !g.discarding
     }
 
     /// Diagnostics tail (kernel stderr, at most the last 8 KiB).
@@ -648,7 +1272,8 @@ impl ReplKernelManager {
         // A failed cell may have bound names before it failed.
         self.inner.notify_change(KernelChange::Cell);
         let result = result?;
-        if result.result.status == ExecuteStatus::Ok {
+        // A cell in the background captures once it settles.
+        if result.result.status == ExecuteStatus::Ok && result.result.detached.is_none() {
             self.schedule_snapshot();
         }
         Ok(result.result)
@@ -878,8 +1503,8 @@ impl ReplKernelManager {
     /// failed or timed out. `None` when the kernel isn't running.
     ///
     /// The listing opens each not-yet-connected server (bounded by
-    /// `per_server_timeout_ms`), so the call can take seconds; callers
-    /// bound it with their own deadline.
+    /// `per_server_timeout_ms`), so the call can take seconds; it settles
+    /// within one per-server timeout plus a margin.
     pub async fn mcp_tool_listing(
         &self,
         servers: &[String],
@@ -891,31 +1516,32 @@ impl ReplKernelManager {
         if servers.is_empty() {
             return Some(Vec::new());
         }
-        let opts = ExecuteOptions {
-            internal: true,
-            ..ExecuteOptions::default()
-        };
-        let request = Request::McpStatus {
-            servers: servers.to_vec(),
-            timeout_ms: per_server_timeout_ms,
-        };
-        match self.enqueue_request(request, "", opts, None).await {
-            Ok(r) if r.result.status == ExecuteStatus::Ok => {
-                let connections = r
-                    .done_fields
-                    .as_ref()
-                    .and_then(|fields| fields.get("connections"))
+        // Out-of-band, on the runtime's own MCP lane: the listing never
+        // waits behind a cell, and a slow or unreachable server never holds
+        // the next cell behind its handshake. The kernel lists the servers
+        // concurrently, so one per-server timeout plus a margin bounds it.
+        let bound = Duration::from_millis(
+            per_server_timeout_ms.saturating_add(MCP_STATUS_SETTLE_MARGIN_MS),
+        );
+        match self
+            .side_request(
+                json!({
+                    "type": "mcp_status",
+                    "servers": servers,
+                    "timeout_ms": per_server_timeout_ms,
+                }),
+                "mcp tool listing",
+                bound,
+            )
+            .await
+        {
+            Ok(fields) => Some(
+                fields
+                    .get("connections")
                     .and_then(Value::as_array)
-                    .cloned();
-                Some(connections.unwrap_or_default())
-            }
-            Ok(r) => {
-                self.inner.append_diagnostic(&format!(
-                    "mcp tool listing failed: {}",
-                    describe_failure(&r.result)
-                ));
-                None
-            }
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             Err(error) => {
                 self.inner
                     .append_diagnostic(&format!("mcp tool listing error: {error:#}"));

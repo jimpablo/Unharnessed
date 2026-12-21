@@ -18,8 +18,8 @@ use crate::kernel::shared::HostRequestHandlers;
 use crate::session::manager::SessionManager;
 use crate::skills::{get_python_skill_runtime_info, Skill};
 use crate::tools::ipython::{
-    IpythonKernelProvisioner, IpythonToolOptions, KernelAttachment, KernelErrorInfo,
-    KernelExecError, KernelExecuteOptions, KernelExecutor,
+    BackgroundCell, CellStop, IpythonKernelProvisioner, IpythonToolOptions, KernelAttachment,
+    KernelErrorInfo, KernelExecError, KernelExecuteOptions, KernelExecutor,
 };
 
 use super::runtime::SessionRuntime;
@@ -96,6 +96,7 @@ pub fn kernel_provisioner(
     on_restore: Option<crate::kernel::provisioner::RestoreCallback>,
     on_background_work_settled: Option<crate::kernel::shared::BackgroundWorkSettledCallback>,
     on_unavailable_skills: Option<crate::kernel::provisioner::UnavailableSkillsCallback>,
+    cell_wait_ms: Option<u64>,
 ) -> Arc<KernelProvisioner> {
     let mut env = HashMap::with_capacity(2);
     env.insert(
@@ -124,6 +125,7 @@ pub fn kernel_provisioner(
             on_restore,
             on_background_work_settled,
             on_unavailable_skills,
+            cell_wait_ms,
         },
     ))
 }
@@ -139,8 +141,14 @@ impl IpythonKernelProvisioner for KernelProvisioner {
             // The tool contract uses the raw cancellation token; the kernel
             // wraps it in its own abort signal.
             let signal = signal.map(crate::kernel::cancellation::AbortSignal::from_token);
+            let (background_sink, pending) = this.background_cell_sink();
             let manager = this.ensure(on_progress, signal).await?;
-            Ok(Box::new(KernelManagerExecutor { manager }) as Box<dyn KernelExecutor>)
+            Ok(Box::new(KernelManagerExecutor {
+                manager,
+                background_sink,
+                pending,
+                provisioner: this.clone(),
+            }) as Box<dyn KernelExecutor>)
         })
     }
 
@@ -150,12 +158,71 @@ impl IpythonKernelProvisioner for KernelProvisioner {
             this.kill();
         })
     }
+
+    fn supports_background_cells(&self) -> bool {
+        // `pythonCellTimeoutMs: 0`: a call always waits for its cell.
+        self.cell_wait_ms() != Some(0)
+    }
+
+    fn default_wait_ms(&self) -> u64 {
+        self.cell_wait_ms()
+            .filter(|ms| *ms > 0)
+            .unwrap_or(crate::tools::ipython::DEFAULT_CELL_TIMEOUT_S * 1000)
+    }
+
+    fn observe_cell(&self, code: &str) -> crate::tools::busy_wait::SpinAction {
+        KernelProvisioner::observe_cell(self, code)
+    }
+
+    fn stop_cell(&self, cell: u64) -> Pin<Box<dyn Future<Output = CellStop> + Send>> {
+        let this = self.clone();
+        Box::pin(async move {
+            match KernelProvisioner::stop_cell(&this, cell).await {
+                crate::kernel::manager::CellStop::NotRunning => CellStop::NotRunning,
+                crate::kernel::manager::CellStop::Stopped => CellStop::Stopped,
+                crate::kernel::manager::CellStop::KernelRetired { why } => {
+                    CellStop::KernelRetired {
+                        why,
+                        outlive_s: crate::kernel::manager::cell_stop_outlive_seconds(),
+                    }
+                }
+                crate::kernel::manager::CellStop::Blocked { holder } => {
+                    CellStop::Blocked { holder }
+                }
+                crate::kernel::manager::CellStop::Unresponsive { sent } => {
+                    CellStop::Unresponsive { sent }
+                }
+            }
+        })
+    }
+
+    fn reset_polling(&self) {
+        KernelProvisioner::reset_polling(self);
+    }
+
+    fn take_background_cells<'a>(
+        &'a self,
+        signal: Option<&'a crate::tools::tool_definition::AbortSignal>,
+    ) -> Pin<Box<dyn Future<Output = Vec<crate::tools::ipython::ExecuteResult>> + Send + 'a>> {
+        Box::pin(async move {
+            KernelProvisioner::take_background_cells(self, false, signal)
+                .await
+                .into_iter()
+                .map(|outcome| convert_execute_result(outcome.result))
+                .collect()
+        })
+    }
 }
 
 /// Adapts the kernel manager to the ipython tool's executor contract,
 /// converting the kernel protocol result to the tool-facing shape.
 struct KernelManagerExecutor {
     manager: crate::kernel::manager::ReplKernelManager,
+    /// Receives the completion of a cell that continued in the background.
+    background_sink: crate::kernel::shared::BackgroundCellCallback,
+    pending: Arc<crate::kernel::shared::PendingCompletions>,
+    /// Hears the cell numbers the kernel reports.
+    provisioner: KernelProvisioner,
 }
 
 impl KernelExecutor for KernelManagerExecutor {
@@ -172,17 +239,45 @@ impl KernelExecutor for KernelManagerExecutor {
         let manager = self.manager.clone();
         let code = code.to_string();
         let signal = options.signal;
+        let wait_ms = options.wait_ms;
+        // The interface's live view of the output, while the call waits (the
+        // manager stops feeding it once the cell continues in the background).
+        let on_stream = options.live_output.map(|live| {
+            Arc::new(
+                move |chunk: &str, stream: crate::kernel::shared::StreamName| {
+                    live(
+                        chunk,
+                        match stream {
+                            crate::kernel::shared::StreamName::Stdout => "stdout",
+                            crate::kernel::shared::StreamName::Stderr => "stderr",
+                        },
+                    );
+                },
+            ) as crate::kernel::shared::StreamCallback
+        });
+        let on_background_cell = Some(Arc::clone(&self.background_sink));
+        let provisioner = self.provisioner.clone();
+        let wake = provisioner.cell_wake();
+        let pending_completions = Some(self.pending.clone());
         Box::pin(async move {
             let result = manager
                 .execute(
                     &code,
                     crate::kernel::shared::ExecuteOptions {
                         signal: signal.map(crate::kernel::cancellation::AbortSignal::from_token),
+                        on_stream,
+                        wait_ms,
+                        on_background_cell,
+                        wake,
+                        pending_completions,
                         ..Default::default()
                     },
                 )
                 .await
                 .map_err(KernelExecError::Other)?;
+            if let Some(cell) = result.cell {
+                provisioner.note_cell(cell);
+            }
             Ok(convert_execute_result(result))
         })
     }
@@ -200,21 +295,37 @@ fn convert_status(
     }
 }
 
-fn convert_execute_result(
+pub(crate) fn convert_execute_result(
     result: crate::kernel::shared::ExecuteResult,
 ) -> crate::tools::ipython::ExecuteResult {
     crate::tools::ipython::ExecuteResult {
         status: convert_status(result.status),
         stdout: result.stdout,
         stderr: result.stderr,
+        stdout_cut: result.stdout_cut,
+        stderr_cut: result.stderr_cut,
+        result_cut: result.result_cut,
+        cell: result.cell,
+        background: result.detached.map(|detached| BackgroundCell {
+            cell: detached.cell,
+            waited_ms: detached.waited_ms,
+            waiting: detached.waiting,
+            steered: detached.reason == crate::kernel::shared::DetachReason::Steered,
+            shown_stdout: detached.shown_stdout,
+            shown_stderr: detached.shown_stderr,
+        }),
         result: result.result,
         duration_ms: Some(result.duration_ms),
         background_output: result.background_output,
+        background_output_cut: result.background_output_cut,
         error: result.error.map(|error| KernelErrorInfo {
             ename: error.ename,
             evalue: error.evalue,
             traceback: error.traceback,
         }),
+        error_tail: result.error_tail,
+        record_losses: result.record_losses,
+        handle_tail: result.handle_tail,
         attachments: result
             .attachments
             .unwrap_or_default()
@@ -225,6 +336,45 @@ fn convert_execute_result(
             })
             .collect(),
     }
+}
+
+/// The highest cell number the conversation shows: in an ipython result
+/// (its cell, the cell it left in the background, the cell whose stop
+/// restarted the kernel) or in the report of a cell that ended in the
+/// background. A resumed session numbers its new cells after it.
+#[must_use]
+pub(crate) fn last_cell_shown(entries: &[uh_types::session::FileEntry]) -> Option<u64> {
+    use uh_types::session::{AgentMessage, FileEntry};
+    fn cells(details: Option<&serde_json::Value>) -> impl Iterator<Item = u64> + '_ {
+        [
+            details.and_then(|d| d.get("cell")),
+            details.and_then(|d| d.pointer("/background/cell")),
+            details.and_then(|d| d.pointer("/kernelRestart/cell")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_u64)
+    }
+    let report = super::messages::BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE;
+    entries
+        .iter()
+        .flat_map(|entry| -> Vec<u64> {
+            match entry {
+                FileEntry::Message {
+                    message: AgentMessage::ToolResult(result),
+                    ..
+                } if result.tool_name == "ipython" => cells(result.details.as_ref()).collect(),
+                FileEntry::Message {
+                    message: AgentMessage::Custom(custom),
+                    ..
+                } if custom.custom_type == report => cells(custom.details.as_ref()).collect(),
+                FileEntry::CustomMessage { payload, .. } if payload.custom_type == report => {
+                    cells(payload.details.as_ref()).collect()
+                }
+                _ => Vec::new(),
+            }
+        })
+        .max()
 }
 
 /// Build the ipython tool options for a wired kernel provisioner.
