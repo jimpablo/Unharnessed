@@ -5,8 +5,9 @@ use serde_json::{json, Map, Value};
 
 use crate::providers::anthropic::convert::{convert_messages, convert_tools};
 use crate::providers::anthropic::{
-    get_anthropic_compat, is_always_on_adaptive_thinking_model, supports_adaptive_thinking,
-    AnthropicOptions, AnthropicThinkingDisplay, CacheControl,
+    get_anthropic_compat, is_always_on_adaptive_thinking_model, is_opus_5_6,
+    supports_adaptive_thinking, AnthropicEffort, AnthropicOptions, AnthropicThinkingDisplay,
+    CacheControl,
 };
 use crate::types::{Context, Model, SESSION_TAIL_PREFIX};
 use crate::utils_inner::sanitize_unicode::sanitize_surrogates;
@@ -63,12 +64,17 @@ pub(crate) fn build_params(
         );
     }
 
+    // Simple calls without a reasoning level (including /compact) request
+    // disabled thinking. Opus 5.6 requires adaptive thinking even then.
+    let (thinking_enabled, effort) = match options.and_then(|options| options.thinking_enabled) {
+        Some(false) if is_opus_5_6(&model.id) => (Some(true), Some(AnthropicEffort::Low)),
+        enabled => (enabled, options.and_then(|options| options.effort)),
+    };
+
     // Temperature is incompatible with extended thinking (adaptive or
     // budget-based), and always-on models reject sampling params outright.
     if let Some(temperature) = base.temperature {
-        if options.map(|options| options.thinking_enabled) != Some(Some(true))
-            && !is_always_on_adaptive_thinking_model(&model.id)
-        {
+        if thinking_enabled != Some(true) && !is_always_on_adaptive_thinking_model(&model.id) {
             params.insert("temperature".into(), json!(temperature));
         }
     }
@@ -89,7 +95,7 @@ pub(crate) fn build_params(
 
     // Configure thinking mode: adaptive, budget-based, or explicitly disabled.
     if model.reasoning {
-        if options.map(|options| options.thinking_enabled) == Some(Some(true)) {
+        if thinking_enabled == Some(true) {
             let display = options
                 .and_then(|options| options.thinking_display)
                 .unwrap_or(AnthropicThinkingDisplay::Summarized);
@@ -98,7 +104,7 @@ pub(crate) fn build_params(
                     "thinking".into(),
                     json!({ "type": "adaptive", "display": display.as_str() }),
                 );
-                if let Some(effort) = options.and_then(|options| options.effort) {
+                if let Some(effort) = effort {
                     params.insert("output_config".into(), json!({ "effort": effort.as_str() }));
                 }
             } else {
@@ -111,7 +117,7 @@ pub(crate) fn build_params(
                     }),
                 );
             }
-        } else if options.map(|options| options.thinking_enabled) == Some(Some(false))
+        } else if thinking_enabled == Some(false)
             && !is_always_on_adaptive_thinking_model(&model.id)
         {
             params.insert("thinking".into(), json!({ "type": "disabled" }));

@@ -181,7 +181,8 @@ def apply_thinking_level_rules(entry: dict) -> None:
         merge(xhigh="xhigh", max="max")
     if has("fable-5", "mythos-5"):
         merge(off=None, xhigh="xhigh", max="max")
-    if has("opus-5-5", "opus-5.5"):
+    always_on_opus = has("opus-5-5", "opus-5.5", "opus-5-6", "opus-5.6")
+    if always_on_opus:
         merge(off=None)
     if has("mythos-preview"):
         merge(off=None, max="max")
@@ -195,7 +196,7 @@ def apply_thinking_level_rules(entry: dict) -> None:
             merge(off=None, minimal="MINIMAL", low=None, medium=None, high="HIGH")
     # models.dev lists effort levels, not whether thinking can be disabled:
     # only the always-on Anthropic models keep the derived `off: null`.
-    always_on = has("fable-5", "mythos-5", "mythos-preview", "opus-5-5", "opus-5.5")
+    always_on = always_on_opus or has("fable-5", "mythos-5", "mythos-preview")
     levels = entry.get("thinkingLevelMap")
     if api == "anthropic-messages" and levels and "off" in levels and levels["off"] is None and not always_on:
         del levels["off"]
