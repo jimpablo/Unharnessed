@@ -104,13 +104,21 @@ impl TurnBoundaryRequests {
                             requests.bound().map(|runtime| runtime.model_info.clone())
                         })
                         .unwrap_or(model_info);
+                    let mut input: Vec<&str> = model_info
+                        .input
+                        .iter()
+                        .map(|input| match input {
+                            uh_types::ai::ModelInput::Text => "text",
+                            uh_types::ai::ModelInput::Image => "image",
+                        })
+                        .collect();
+                    if uh_types::ai::takes_audio_input(&model_info.provider, &model_info.id) {
+                        input.push("audio");
+                    }
                     Ok(json!({
                         "id": model_info.id,
                         "provider": model_info.provider,
-                        "input": model_info.input.iter().map(|input| match input {
-                            uh_types::ai::ModelInput::Text => "text",
-                            uh_types::ai::ModelInput::Image => "image",
-                        }).collect::<Vec<&str>>(),
+                        "input": input,
                     }))
                 })
             }),

@@ -42,7 +42,8 @@ pub const MAX_ATTACHMENT_DATA_CHARS: usize = 10_000_000;
 
 /// MIME tag the `edit` skill emits diff payloads under.
 pub const DIFF_DISPLAY_MIME: &str = "application/vnd.unharnessed.diff+json";
-/// MIME tag the `attach-image` skill emits media payloads under.
+/// MIME tag the `attach-image` skill and the runtime's `attach_audio` emit
+/// media payloads under.
 pub const ATTACHMENT_DISPLAY_MIME: &str = "application/vnd.unharnessed.attachment+json";
 /// Internal lifetime notices, consumed before user display rendering.
 pub const BASH_ACTIVITY_DISPLAY_MIME: &str = "application/vnd.unharnessed.bash-activity+json";
@@ -119,6 +120,8 @@ pub struct KernelAttachment {
     pub data: String,
     /// Source path, surfaced to the TUI renderer.
     pub path: Option<String>,
+    /// How long a recording plays; `None` for an image.
+    pub duration_ms: Option<u64>,
 }
 
 /// A kernel error reported by a failed cell.
@@ -513,6 +516,7 @@ pub fn parse_attachment_display(
         mime_type: mime_type.to_string(),
         data: data.to_string(),
         path: obj.get("path").and_then(Value::as_str).map(str::to_string),
+        duration_ms: obj.get("duration_ms").and_then(Value::as_u64),
     }))
 }
 

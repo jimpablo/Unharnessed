@@ -41,6 +41,15 @@ fn convert_content_blocks(
             crate::tools::tool_definition::ToolContentBlock::Image { data, mime_type } => {
                 ToolResultContent::Image(uh_agent::types::ImageContent { data, mime_type })
             }
+            crate::tools::tool_definition::ToolContentBlock::Audio {
+                data,
+                mime_type,
+                duration_ms,
+            } => ToolResultContent::Audio(uh_agent::types::AudioContent {
+                data,
+                mime_type,
+                duration_ms,
+            }),
         })
         .collect()
 }

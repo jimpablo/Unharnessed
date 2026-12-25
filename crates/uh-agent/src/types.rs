@@ -100,6 +100,19 @@ pub struct ImageContent {
     pub mime_type: String,
 }
 
+/// Base64-encoded audio content block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioContent {
+    /// Base64 encoded recording.
+    pub data: String,
+    /// e.g. "audio/wav", "audio/mpeg".
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    /// How long the recording plays.
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u64,
+}
+
 /// A content block emitted by an assistant message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -229,6 +242,7 @@ impl Default for UserContent {
 pub enum UserPart {
     Text(TextContent),
     Image(ImageContent),
+    Audio(AudioContent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,12 +318,13 @@ pub struct ToolResultMessage {
     pub timestamp: i64,
 }
 
-/// Content blocks allowed in a tool result (text or image).
+/// Content blocks allowed in a tool result (text, image or audio).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ToolResultContent {
     Text(TextContent),
     Image(ImageContent),
+    Audio(AudioContent),
 }
 
 impl ToolResultContent {

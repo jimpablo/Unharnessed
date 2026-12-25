@@ -333,6 +333,7 @@ pub(crate) fn convert_execute_result(
             .map(|attachment| KernelAttachment {
                 mime_type: attachment.mime_type,
                 data: attachment.data,
+                duration_ms: attachment.duration_ms,
             })
             .collect(),
     }

@@ -43,6 +43,8 @@ const RLM_BOOTSTRAP_RUNTIME_CODE: &str = r#"
 try:
     import rlm as _unharnessed_rlm_module
     bash = _unharnessed_rlm_module.bash
+    if hasattr(_unharnessed_rlm_module, "attach_audio"):
+        attach_audio = _unharnessed_rlm_module.attach_audio
     import rlm.mcp as mcp
 except Exception as _unharnessed_rlm_error:
     _UNHARNESSED_RLM_IMPORT_ERROR = str(_unharnessed_rlm_error)

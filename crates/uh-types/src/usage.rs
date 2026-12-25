@@ -93,6 +93,13 @@ pub fn estimate_tokens(message: &Value) -> u64 {
                     Some("image") => {
                         chars += 4800;
                     }
+                    Some("audio") => {
+                        chars += block
+                            .get("durationMs")
+                            .and_then(Value::as_u64)
+                            .map(crate::ai::audio_estimate_chars)
+                            .unwrap_or_default();
+                    }
                     _ => {}
                 }
             }

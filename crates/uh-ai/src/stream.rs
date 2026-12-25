@@ -128,8 +128,8 @@ fn message_chars(message: &crate::types::Message) -> u64 {
     }
 }
 
-/// Text chars plus 4,800 per image (1,200 tokens) — the session engine's
-/// per-image estimate; raw blocks count their serialized JSON (`user_block_payload`
+/// Text chars plus 4,800 per image (1,200 tokens) and a recording's length —
+/// the session engine's estimates; raw blocks count their serialized JSON (`user_block_payload`
 /// passes un-modeled blocks through as text, so their bytes reach the prompt).
 fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
     blocks
@@ -137,6 +137,9 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
         .map(|block| match block {
             crate::types::UserOrToolContent::Text(text) => text.text.chars().count() as u64,
             crate::types::UserOrToolContent::Image(_) => 4_800,
+            crate::types::UserOrToolContent::Audio(audio) => {
+                uh_types::ai::audio_estimate_chars(audio.duration_ms)
+            }
             crate::types::UserOrToolContent::Raw(value) => {
                 serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64)
             }

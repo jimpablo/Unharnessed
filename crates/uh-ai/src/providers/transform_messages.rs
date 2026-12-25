@@ -8,11 +8,18 @@ use serde_json::Map;
 use crate::types::{
     AssistantContent, AssistantMessage, Message, Model, ModelExt, StopReason, TextContent,
     ToolCall, ToolResultMessage, UserMessage, UserMessageContent, UserOrToolContent,
+    AUDIO_UNSUPPORTED_PLACEHOLDER,
 };
 
 const NON_VISION_USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER: &str =
     "(tool image omitted: model does not support images)";
+const AUDIO_OVER_BUDGET_PLACEHOLDER: &str =
+    "(audio omitted: a request holds 23 minutes of audio at most and newer recordings took them; attach it again to hear it)";
+/// The audio one request carries. The Responses API refuses a request whose
+/// recordings, the past turns' included, decode to over 64 MiB; it decodes
+/// them to 24 kHz mono PCM16, so that is 23 min 18 s whatever their encoding.
+const MAX_REQUEST_AUDIO_MS: u64 = 23 * 60 * 1_000;
 
 fn replace_images_with_placeholder(
     content: &[UserOrToolContent],
@@ -70,6 +77,44 @@ fn downgrade_unsupported_images(messages: &[Message], model: &Model) -> Vec<Mess
         .collect()
 }
 
+/// Leave the audio the request can carry: none for a model that cannot hear,
+/// else the most recent recordings. Text stands for the others: one refused
+/// recording would fail every later request of the session.
+fn limit_audio(messages: &mut [Message], model: &Model) {
+    let hears = model.supports_audio_input();
+    let mut left_ms = if hears { MAX_REQUEST_AUDIO_MS } else { 0 };
+    let placeholder = if hears {
+        AUDIO_OVER_BUDGET_PLACEHOLDER
+    } else {
+        AUDIO_UNSUPPORTED_PLACEHOLDER
+    };
+    for message in messages.iter_mut().rev() {
+        let blocks = match message {
+            Message::User(UserMessage {
+                content: UserMessageContent::Blocks(blocks),
+                ..
+            }) => blocks,
+            Message::ToolResult(tool_result) => &mut tool_result.content,
+            Message::User(_) | Message::Assistant(_) => continue,
+        };
+        for block in blocks.iter_mut().rev() {
+            let UserOrToolContent::Audio(audio) = block else {
+                continue;
+            };
+            if hears && audio.duration_ms <= left_ms {
+                left_ms -= audio.duration_ms;
+                continue;
+            }
+            left_ms = 0;
+            *block = UserOrToolContent::Text(TextContent {
+                text: placeholder.to_string(),
+                text_signature: None,
+                rest: Map::default(),
+            });
+        }
+    }
+}
+
 type Normalizer<'a> = dyn Fn(&str, &Model, &AssistantMessage) -> Option<String> + 'a;
 
 /// Core port of `transformMessages`: tool-call ID normalization plus
@@ -83,9 +128,10 @@ pub fn transform_messages_with_normalizer(
     normalize_tool_call_id: &Normalizer<'_>,
 ) -> Vec<Message> {
     let mut tool_call_id_map: HashMap<String, String> = HashMap::new();
-    let image_aware = downgrade_unsupported_images(messages, model);
+    let mut media_aware = downgrade_unsupported_images(messages, model);
+    limit_audio(&mut media_aware, model);
 
-    let transformed: Vec<Message> = image_aware
+    let transformed: Vec<Message> = media_aware
         .iter()
         .map(|msg| match msg {
             Message::User(_) => msg.clone(),

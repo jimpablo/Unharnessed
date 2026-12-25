@@ -277,6 +277,8 @@ A skill is a folder with a `SKILL.md` (a name, a one-line description, then inst
 | `mcp` | `await mcp.search_tools(...)`, `.call_tool(...)`, ... | [MCP](#mcp-inside-the-kernel) |
 | `attach-image` | `await attach_image(*paths)` | puts images in the model's context |
 
+With GPT-6.3 Astra, the only model that hears, the kernel also has `await attach_audio(*paths)`: it puts recordings (WAV, MP3, M4A, OGG) in the context, as sound and not as a transcript. The other models are not told of it.
+
 Skills are discovered from `~/.unharnessed/skills`, `<project>/.unharnessed/skills`, `.agents/skills` in the project and its parent directories, and the `skills` setting. `--skill <path>` adds one, `--no-skills` turns discovery off.
 
 ### `AGENTS.md` / `CLAUDE.md`

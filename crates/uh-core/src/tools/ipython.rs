@@ -23,6 +23,9 @@ use crate::tools::tool_definition::{
 
 /// Mime types the model context accepts as images.
 pub const IMAGE_MIME_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+/// Mime types the model context accepts as recordings (those `attach_audio`
+/// emits).
+pub const AUDIO_MIME_TYPES: [&str; 4] = ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg"];
 
 // ---------------------------------------------------------------------------
 // Kernel execution types
@@ -36,12 +39,31 @@ pub struct KernelErrorInfo {
     pub traceback: Vec<String>,
 }
 
-/// A media attachment loaded into context (e.g. by the attach-image skill).
+/// A media attachment loaded into context (by the attach-image skill or
+/// `attach_audio`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelAttachment {
     pub mime_type: String,
     /// Base64 payload.
     pub data: String,
+    /// How long a recording plays; `None` for an image.
+    pub duration_ms: Option<u64>,
+}
+
+impl KernelAttachment {
+    /// Whether the model context takes it as an image.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        IMAGE_MIME_TYPES.contains(&self.mime_type.as_str())
+    }
+
+    /// How long it plays, when the model context takes it as a recording:
+    /// one of unknown length has no place in a request's audio budget.
+    #[must_use]
+    pub fn audio_duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+            .filter(|_| AUDIO_MIME_TYPES.contains(&self.mime_type.as_str()))
+    }
 }
 
 /// Outcome of one kernel cell execution.
@@ -410,14 +432,21 @@ pub trait IpythonToolUi: Send + Sync {
 // Tool definition
 // ---------------------------------------------------------------------------
 
-/// Turn kernel image attachments into image blocks; non-images are dropped.
-pub fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
+/// Turn kernel attachments into image and audio blocks; the rest is dropped.
+pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
     attachments
         .iter()
-        .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
-        .map(|a| ToolContentBlock::Image {
-            data: a.data.clone(),
-            mime_type: a.mime_type.clone(),
+        .filter_map(|a| {
+            let (data, mime_type) = (a.data.clone(), a.mime_type.clone());
+            if a.is_image() {
+                return Some(ToolContentBlock::Image { data, mime_type });
+            }
+            a.audio_duration_ms()
+                .map(|duration_ms| ToolContentBlock::Audio {
+                    data,
+                    mime_type,
+                    duration_ms,
+                })
         })
         .collect()
 }
@@ -813,12 +842,21 @@ fn report_header(result: &ExecuteResult, skipped: bool) -> String {
     if skipped {
         header.push_str("; what its call's result showed is not repeated");
     }
-    let images = image_blocks_from_attachments(&result.attachments).len();
-    match images {
-        0 => {}
-        1 => header.push_str("; its image follows"),
-        n => {
-            let _ = write!(header, "; its {n} images follow");
+    let attached = &result.attachments;
+    let images = attached.iter().filter(|a| a.is_image()).count();
+    let recordings = attached
+        .iter()
+        .filter(|a| a.audio_duration_ms().is_some())
+        .count();
+    for (count, noun) in [(images, "image"), (recordings, "recording")] {
+        match count {
+            0 => {}
+            1 => {
+                let _ = write!(header, "; its {noun} follows");
+            }
+            n => {
+                let _ = write!(header, "; its {n} {noun}s follow");
+            }
         }
     }
     header.push(']');
@@ -1169,12 +1207,12 @@ async fn run_ipython_call(
         text.push_str(note);
     }
 
-    // Images in the order of the text: this cell's, then each report's
+    // Media in the order of the text: this cell's, then each report's
     // (whose header says they follow).
     let mut content = vec![ToolContentBlock::text(text)];
-    content.extend(image_blocks_from_attachments(&r.attachments));
+    content.extend(media_blocks_from_attachments(&r.attachments));
     for report in &ended {
-        content.extend(image_blocks_from_attachments(&report.attachments));
+        content.extend(media_blocks_from_attachments(&report.attachments));
     }
 
     let mut details = json!({

@@ -10,7 +10,8 @@ use serde_json::{json, Map, Value};
 
 use crate::providers::transform_messages::transform_messages_with_normalizer;
 use crate::types::{
-    AssistantContent, AssistantMessage, Context, Model, ModelExt, TextSignaturePhase, Tool,
+    AssistantContent, AssistantMessage, AudioContent, Context, Model, ModelExt, TextSignaturePhase,
+    Tool,
 };
 use crate::utils_inner::hash::short_hash;
 use crate::utils_inner::sanitize_unicode::sanitize_surrogates;
@@ -116,6 +117,15 @@ fn build_foreign_responses_item_id(item_id: &str) -> String {
     }
 }
 
+/// One recording as the Responses API takes it, in a user message or a tool
+/// output.
+fn input_audio(audio: &AudioContent) -> Value {
+    json!({
+        "type": "input_audio",
+        "audio_url": format!("data:{};base64,{}", audio.mime_type, audio.data),
+    })
+}
+
 /// Convert a conversation to Responses API `input` items.
 // Long by design (a 1:1 port of the upstream provider shape); refactoring is out of scope for the zero-behavior pedantic sweep.
 #[allow(clippy::too_many_lines)]
@@ -180,20 +190,27 @@ pub fn convert_responses_messages(
                 UserMessageContent::Blocks(blocks) => {
                     let content_items: Vec<Value> = blocks
                         .iter()
-                        .map(|item| match crate::types::user_block_payload(item) {
-                            crate::types::UserBlockPayload::Text(text) => json!({
-                                "type": "input_text",
-                                "text": sanitize_surrogates(text),
-                            }),
-                            crate::types::UserBlockPayload::Image { data, mime_type } => json!({
-                                "type": "input_image",
-                                "detail": "auto",
-                                "image_url": format!("data:{mime_type};base64,{data}"),
-                            }),
-                            crate::types::UserBlockPayload::Opaque(json) => json!({
-                                "type": "input_text",
-                                "text": sanitize_surrogates(&json),
-                            }),
+                        .map(|item| {
+                            if let UserOrToolContent::Audio(audio) = item {
+                                return input_audio(audio);
+                            }
+                            match crate::types::user_block_payload(item) {
+                                crate::types::UserBlockPayload::Text(text) => json!({
+                                    "type": "input_text",
+                                    "text": sanitize_surrogates(text),
+                                }),
+                                crate::types::UserBlockPayload::Image { data, mime_type } => {
+                                    json!({
+                                        "type": "input_image",
+                                        "detail": "auto",
+                                        "image_url": format!("data:{mime_type};base64,{data}"),
+                                    })
+                                }
+                                crate::types::UserBlockPayload::Opaque(json) => json!({
+                                    "type": "input_text",
+                                    "text": sanitize_surrogates(&json),
+                                }),
+                            }
                         })
                         .collect();
                     if content_items.is_empty() {
@@ -319,6 +336,11 @@ pub fn convert_responses_messages(
                     .content
                     .iter()
                     .any(|block| matches!(block, UserOrToolContent::Image(_)));
+                // What the model cannot hear is text already (`limit_audio`).
+                let has_audio = tool_result
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, UserOrToolContent::Audio(_)));
                 let has_text = !text_result.is_empty();
                 let call_id = tool_result
                     .tool_call_id
@@ -326,7 +348,7 @@ pub fn convert_responses_messages(
                     .next()
                     .unwrap_or_default();
 
-                let output_value = if has_images && model.supports_image_input() {
+                let output_value = if has_audio || (has_images && model.supports_image_input()) {
                     let mut content_parts: Vec<Value> = Vec::new();
                     if has_text {
                         content_parts.push(json!({
@@ -335,12 +357,16 @@ pub fn convert_responses_messages(
                         }));
                     }
                     for block in &tool_result.content {
-                        if let UserOrToolContent::Image(image) = block {
-                            content_parts.push(json!({
+                        match block {
+                            UserOrToolContent::Image(image) => content_parts.push(json!({
                                 "type": "input_image",
                                 "detail": "auto",
                                 "image_url": format!("data:{};base64,{}", image.mime_type, image.data),
-                            }));
+                            })),
+                            UserOrToolContent::Audio(audio) => {
+                                content_parts.push(input_audio(audio));
+                            }
+                            UserOrToolContent::Text(_) | UserOrToolContent::Raw(_) => {}
                         }
                     }
                     json!(content_parts)

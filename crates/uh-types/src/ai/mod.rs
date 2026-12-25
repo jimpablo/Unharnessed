@@ -280,6 +280,35 @@ pub struct ImageContent {
     pub rest: JsonMap,
 }
 
+/// Audio content block (`type: "audio"`); data is base64.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioContent {
+    pub data: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    /// How long the recording plays: what it costs a request, whatever its
+    /// encoding.
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u64,
+    #[serde(flatten)]
+    pub rest: JsonMap,
+}
+
+/// What a recording counts for in a chars/4 token estimate: the providers
+/// charge its context 10 tokens per second.
+#[must_use]
+pub fn audio_estimate_chars(duration_ms: u64) -> u64 {
+    duration_ms.saturating_mul(40).div_ceil(1_000)
+}
+
+/// Whether a model hears audio input: `GPT-6.3 Astra` alone, on the API and
+/// on the `ChatGPT` subscription. Decided here, not in the model catalog:
+/// the released clients drop a catalog entry with an input they don't know.
+#[must_use]
+pub fn takes_audio_input(provider: &str, model_id: &str) -> bool {
+    matches!(provider, "openai" | "openai-codex") && model_id == "gpt-6.3-astra"
+}
+
 /// Tool call content block (`type: "toolCall"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -310,6 +339,7 @@ pub struct ToolCall {
 pub enum UserContentBlock {
     Text(TextContent),
     Image(ImageContent),
+    Audio(AudioContent),
     /// Un-modeled block: a missing or unknown `type` tag, or any other JSON
     /// shape that is not a known variant. Serialized verbatim.
     Raw(Value),
@@ -320,6 +350,7 @@ impl Serialize for UserContentBlock {
         match self {
             Self::Text(text) => serialize_tagged_block("text", text, serializer),
             Self::Image(image) => serialize_tagged_block("image", image, serializer),
+            Self::Audio(audio) => serialize_tagged_block("audio", audio, serializer),
             Self::Raw(value) => value.serialize(serializer),
         }
     }
@@ -357,6 +388,8 @@ impl<'de> Deserialize<'de> for UserContentBlock {
             "image" => serde_json::from_value::<ImageContent>(payload)
                 .map(Self::Image)
                 .map_err(|e| <D::Error as serde::de::Error>::custom(e.to_string())),
+            "audio" => Ok(serde_json::from_value::<AudioContent>(payload)
+                .map_or_else(|_| Self::Raw(value), Self::Audio)),
             _ => Ok(Self::Raw(value)),
         }
     }
@@ -383,7 +416,7 @@ impl UserContentBlock {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text(content) => Some(content.text.as_str()),
-            Self::Image(_) => None,
+            Self::Image(_) | Self::Audio(_) => None,
             Self::Raw(raw) => raw.get("text").and_then(Value::as_str),
         }
     }
@@ -394,7 +427,7 @@ impl UserContentBlock {
     pub fn image(&self) -> Option<(&str, &str)> {
         match self {
             Self::Image(content) => Some((content.data.as_str(), content.mime_type.as_str())),
-            Self::Text(_) => None,
+            Self::Text(_) | Self::Audio(_) => None,
             Self::Raw(raw) => {
                 let data = raw.get("data").and_then(Value::as_str)?;
                 let mime_type = raw.get("mimeType").and_then(Value::as_str)?;
@@ -435,7 +468,9 @@ impl UserContent {
                 .iter()
                 .filter_map(|b| match b {
                     UserContentBlock::Text(t) => Some(t.text.clone()),
-                    UserContentBlock::Image(_) | UserContentBlock::Raw(_) => None,
+                    UserContentBlock::Image(_)
+                    | UserContentBlock::Audio(_)
+                    | UserContentBlock::Raw(_) => None,
                 })
                 .collect::<Vec<_>>()
                 .join(" "),

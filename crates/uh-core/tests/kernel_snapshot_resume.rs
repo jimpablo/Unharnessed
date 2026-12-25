@@ -182,7 +182,8 @@ async fn tool_result_texts(engine: &uh_core::session_engine::engine::SessionEngi
                     .iter()
                     .filter_map(|block| match block {
                         uh_agent::types::ToolResultContent::Text(text) => Some(text.text.clone()),
-                        uh_agent::types::ToolResultContent::Image(_) => None,
+                        uh_agent::types::ToolResultContent::Image(_)
+                        | uh_agent::types::ToolResultContent::Audio(_) => None,
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),

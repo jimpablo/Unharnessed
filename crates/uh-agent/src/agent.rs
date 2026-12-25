@@ -222,7 +222,8 @@ fn batch_preview(batch: &[AgentMessage]) -> String {
                             .iter()
                             .filter_map(|part| match part {
                                 crate::types::UserPart::Text(text) => Some(text.text.as_str()),
-                                crate::types::UserPart::Image(_) => None,
+                                crate::types::UserPart::Image(_)
+                                | crate::types::UserPart::Audio(_) => None,
                             })
                             .collect();
                         (!text.is_empty()).then(|| text.join(" "))

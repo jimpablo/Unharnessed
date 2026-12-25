@@ -168,7 +168,7 @@ fn user_text(message: &uh_agent::types::Message) -> String {
             .iter()
             .filter_map(|part| match part {
                 uh_agent::types::UserPart::Text(text) => Some(text.text.clone()),
-                uh_agent::types::UserPart::Image(_) => None,
+                uh_agent::types::UserPart::Image(_) | uh_agent::types::UserPart::Audio(_) => None,
             })
             .collect::<Vec<_>>()
             .join(" "),

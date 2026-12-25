@@ -209,7 +209,7 @@ pub fn create_async_bash_completion_message(
 /// A cell that ended in the background (its call had stopped waiting for
 /// it): the turn runs on this row, whose text is the cell's report — how it
 /// ended and its output, as an ipython result shows it — followed by the
-/// images the cell showed.
+/// images and recordings the cell showed.
 #[must_use]
 pub fn create_background_cell_message(
     report: String,
@@ -218,24 +218,33 @@ pub fn create_background_cell_message(
     attachments: &[crate::tools::ipython::KernelAttachment],
     timestamp: u64,
 ) -> uh_types::session::CustomMessage {
-    let images: Vec<UserContentBlock> = attachments
+    let media: Vec<UserContentBlock> = attachments
         .iter()
-        .filter(|attachment| {
-            crate::tools::ipython::IMAGE_MIME_TYPES.contains(&attachment.mime_type.as_str())
-        })
-        .map(|attachment| {
-            UserContentBlock::Image(uh_types::ai::ImageContent {
-                data: attachment.data.clone(),
-                mime_type: attachment.mime_type.clone(),
-                rest: serde_json::Map::default(),
+        .filter_map(|attachment| {
+            let (data, mime_type) = (attachment.data.clone(), attachment.mime_type.clone());
+            let rest = serde_json::Map::default();
+            if attachment.is_image() {
+                return Some(UserContentBlock::Image(uh_types::ai::ImageContent {
+                    data,
+                    mime_type,
+                    rest,
+                }));
+            }
+            attachment.audio_duration_ms().map(|duration_ms| {
+                UserContentBlock::Audio(uh_types::ai::AudioContent {
+                    data,
+                    mime_type,
+                    duration_ms,
+                    rest,
+                })
             })
         })
         .collect();
-    let content = if images.is_empty() {
+    let content = if media.is_empty() {
         UserContent::Text(report)
     } else {
         let mut blocks = vec![text_block(report)];
-        blocks.extend(images);
+        blocks.extend(media);
         UserContent::Blocks(blocks)
     };
     uh_types::session::CustomMessage {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .audio import attach_audio
 from .bash import BashHandle, BashResult, bash
 
 
@@ -48,6 +49,7 @@ __all__ = [
     "McpIntegration",
     "McpToolError",
     "NotEnabled",
+    "attach_audio",
     "bash",
     "emit",
     "host_request",

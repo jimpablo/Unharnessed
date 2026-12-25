@@ -12,15 +12,15 @@ pub use uh_types::JsNumber;
 
 pub use uh_types::ai::{
     AnthropicMessagesCompat, Api, AssistantContentBlock as AssistantContent, AssistantMessage,
-    AssistantMessageDiagnostic, AssistantMessageEvent, CacheControlFormat, CacheRetention,
-    CompatKind, Context, DataCollection, DiagnosticCode, DiagnosticErrorInfo, DoneStopReason,
-    ErrorStopReason, ImageContent, KnownApi, KnownProvider, MaxTokensField, Message, Model,
-    ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, NumOrString, OpenAiCompletionsCompat,
-    OpenAiResponsesCompat, OpenRouterMaxPrice, OpenRouterRouting, OpenRouterSort,
-    OpenRouterThreshold, Provider, ProviderResponse, ServiceTier, StopReason, TextContent,
-    TextSignaturePhase, TextSignatureV1, ThinkingBudgets, ThinkingContent, ThinkingFormat,
-    ThinkingLevel, ThinkingLevelMap, Tool, ToolCall, ToolResultMessage, Transport, Usage,
-    UsageCost, UserContent as UserMessageContent, UserContentBlock as UserOrToolContent,
+    AssistantMessageDiagnostic, AssistantMessageEvent, AudioContent, CacheControlFormat,
+    CacheRetention, CompatKind, Context, DataCollection, DiagnosticCode, DiagnosticErrorInfo,
+    DoneStopReason, ErrorStopReason, ImageContent, KnownApi, KnownProvider, MaxTokensField,
+    Message, Model, ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, NumOrString,
+    OpenAiCompletionsCompat, OpenAiResponsesCompat, OpenRouterMaxPrice, OpenRouterRouting,
+    OpenRouterSort, OpenRouterThreshold, Provider, ProviderResponse, ServiceTier, StopReason,
+    TextContent, TextSignaturePhase, TextSignatureV1, ThinkingBudgets, ThinkingContent,
+    ThinkingFormat, ThinkingLevel, ThinkingLevelMap, Tool, ToolCall, ToolResultMessage, Transport,
+    Usage, UsageCost, UserContent as UserMessageContent, UserContentBlock as UserOrToolContent,
     UserMessage, SESSION_TAIL_PREFIX,
 };
 
@@ -48,7 +48,12 @@ pub enum UserBlockPayload<'a> {
     Opaque(String),
 }
 
-/// Classify a user/tool-result block for provider payload conversion.
+/// What stands for a recording where the model cannot hear it.
+pub const AUDIO_UNSUPPORTED_PLACEHOLDER: &str = "(audio omitted: model does not support audio)";
+
+/// Classify a user/tool-result block for provider payload conversion. A
+/// recording is its placeholder: the one conversion that sends audio (the
+/// Responses API) takes these blocks before it asks here.
 #[must_use]
 pub fn user_block_payload(block: &UserOrToolContent) -> UserBlockPayload<'_> {
     if let Some(text) = block.text() {
@@ -56,6 +61,9 @@ pub fn user_block_payload(block: &UserOrToolContent) -> UserBlockPayload<'_> {
     }
     if let Some((data, mime_type)) = block.image() {
         return UserBlockPayload::Image { data, mime_type };
+    }
+    if let UserOrToolContent::Audio(_) = block {
+        return UserBlockPayload::Text(AUDIO_UNSUPPORTED_PLACEHOLDER);
     }
     // Un-modeled without recognized text/image fields: pass the block JSON
     // through as text so a resumed conversation never silently loses content.
@@ -152,6 +160,8 @@ pub trait ModelExt {
     fn thinking_level_map_value(&self, level: ModelThinkingLevel) -> Option<Option<&String>>;
     /// Whether the model accepts image input blocks.
     fn supports_image_input(&self) -> bool;
+    /// Whether the model accepts audio input blocks.
+    fn supports_audio_input(&self) -> bool;
 }
 
 impl ModelExt for Model {
@@ -169,6 +179,10 @@ impl ModelExt for Model {
         self.input
             .iter()
             .any(|mode| matches!(mode, ModelInput::Image))
+    }
+
+    fn supports_audio_input(&self) -> bool {
+        uh_types::ai::takes_audio_input(&self.provider, &self.id)
     }
 }
 

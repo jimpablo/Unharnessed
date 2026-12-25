@@ -114,6 +114,9 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                     .map(|block| match block {
                         uh_types::ai::UserContentBlock::Text(text) => chars(&text.text),
                         uh_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
+                        uh_types::ai::UserContentBlock::Audio(audio) => {
+                            uh_types::ai::audio_estimate_chars(audio.duration_ms)
+                        }
                         // Un-modeled blocks have no modeled size; TS sizes
                         // only typed blocks, so estimate zero.
                         uh_types::ai::UserContentBlock::Raw(_) => 0,
@@ -128,6 +131,9 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                 .map(|block| match block {
                     uh_types::ai::UserContentBlock::Text(text) => chars(&text.text),
                     uh_types::ai::UserContentBlock::Image(_) => 4_800,
+                    uh_types::ai::UserContentBlock::Audio(audio) => {
+                        uh_types::ai::audio_estimate_chars(audio.duration_ms)
+                    }
                     uh_types::ai::UserContentBlock::Raw(_) => 0,
                 })
                 .sum(),

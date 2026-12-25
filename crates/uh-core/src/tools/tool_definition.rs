@@ -33,6 +33,14 @@ pub enum ToolContentBlock {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    Audio {
+        /// Base64 recording.
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        #[serde(rename = "durationMs")]
+        duration_ms: u64,
+    },
 }
 
 impl ToolContentBlock {
@@ -40,12 +48,12 @@ impl ToolContentBlock {
         ToolContentBlock::Text { text: text.into() }
     }
 
-    /// The text of a text block, or `None` for images.
+    /// The text of a text block, or `None` for media.
     #[must_use]
     pub fn as_text(&self) -> Option<&str> {
         match self {
             ToolContentBlock::Text { text } => Some(text),
-            ToolContentBlock::Image { .. } => None,
+            ToolContentBlock::Image { .. } | ToolContentBlock::Audio { .. } => None,
         }
     }
 }
